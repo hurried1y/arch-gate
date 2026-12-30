@@ -15,12 +15,14 @@ from arch_gate.rules.layers import check_layers
 from arch_gate.rules.resource_owner import check_unclosed_resource_owners
 from arch_gate.rules.single_impl import check_single_impl_interfaces
 from arch_gate.rules.static_state import check_mutable_static_state
+from arch_gate.rules.syntax_error import check_syntax_errors
 from arch_gate.rules.test_only import check_test_only
 from arch_gate.rules.top_level_visibility import check_top_level_visibility
 from arch_gate.rules.type_cycles import check_type_cycles
 from arch_gate.rules.visibility import check_visibility
 
 ALL_RULES = (
+    "syntax-error",
     "module-cycle",
     "module-boundary",
     "package-cycle",
@@ -42,6 +44,7 @@ ALL_RULES = (
 
 def evaluate_all_rules(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
     evaluators: List[Tuple[str, Callable[[], List[Finding]]]] = [
+        ("syntax-error", lambda: check_syntax_errors(ir)),
         ("package-cycle", lambda: check_cycles(ir)),
         ("layer-boundary", lambda: check_layers(ir, cfg)),
         ("forbidden-import", lambda: check_forbidden_imports(ir, cfg)),

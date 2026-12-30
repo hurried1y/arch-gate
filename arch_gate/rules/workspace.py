@@ -1,4 +1,4 @@
-"""Workspace-level cross-module rules: module-cycle and module-boundary."""
+"""Workspace-level cross-module rules using exact FQN and declared-package indexing."""
 
 from collections import defaultdict
 from dataclasses import replace
@@ -6,7 +6,7 @@ import os
 from typing import Dict, List, Optional, Set, Tuple
 
 from arch_gate.config import GateConfig
-from arch_gate.ir import Finding, ImportEdge, ModuleIR, normalize_rel_path
+from arch_gate.ir import FileMetrics, Finding, ImportEdge, ModuleIR, normalize_rel_path
 
 
 def infer_module_name(target_dir: str) -> str:
@@ -19,14 +19,84 @@ def infer_module_name(target_dir: str) -> str:
     return os.path.basename(norm)
 
 
-def _match_module_by_import(
+def _match_module_exact(
     target: str,
-    pkg_to_mod: List[Tuple[str, str]],
+    fqn_to_mods: Dict[str, Set[str]],
+    pkg_to_mods: Dict[str, Set[str]],
+    src_mod: str,
+    src_declared_pkgs: Set[str],
 ) -> Optional[str]:
-    for base_pkg, mod_name in pkg_to_mod:
-        if target == base_pkg or target.startswith(base_pkg + "."):
-            return mod_name
+    """Resolves an import or inline FQN to a workspace module using exact declared types/packages only."""
+    if not target:
+        return None
+
+    # 1. Wildcard import `a.b.c.*`: match exact declared package (never parent prefix!)
+    if target.endswith(".*"):
+        pkg = target[:-2]
+        if pkg in src_declared_pkgs:
+            return None
+        mods = pkg_to_mods.get(pkg)
+        if mods:
+            others = mods - {src_mod}
+            if len(others) == 1:
+                return next(iter(others))
+        return None
+
+    # 2. Exact FQN match (`pkg.Type` or `pkg.Outer.Inner`)
+    mods = fqn_to_mods.get(target)
+    if mods:
+        pkg = target.rsplit(".", 1)[0] if "." in target else ""
+        # Split/patched upstream package: if src_mod also declares files in this exact package,
+        # treat sibling patched classes in another module as upstream overrides rather than a dependency.
+        if pkg and pkg in src_declared_pkgs:
+            return None
+        others = mods - {src_mod}
+        if len(others) == 1:
+            return next(iter(others))
+        return None
+
+    # 3. Static member or nested type prefix (`pkg.Type.MEMBER` -> check `pkg.Type`)
+    parts = target.split(".")
+    for k in range(len(parts) - 1, 1, -1):
+        prefix = ".".join(parts[:k])
+        p_mods = fqn_to_mods.get(prefix)
+        if p_mods:
+            pkg = ".".join(parts[: k - 1])
+            if pkg and pkg in src_declared_pkgs:
+                return None
+            others = p_mods - {src_mod}
+            if len(others) == 1:
+                return next(iter(others))
+            return None
+
+    # Anything not declared in any workspace module is an external third-party library
     return None
+
+
+def _owned_namespace_roots(ir: ModuleIR) -> Optional[Set[str]]:
+    """Identifies a module's primary 2-segment package roots to ignore 1-off patched/shaded third-party overrides."""
+    if len(ir.files) < 5:
+        return None
+    counts: Dict[str, int] = defaultdict(int)
+    for tt in ir.top_level_types:
+        if tt.pkg:
+            parts = tt.pkg.split(".")
+            root = ".".join(parts[:2]) if len(parts) >= 2 else parts[0]
+            counts[root] += 1
+    total = sum(counts.values())
+    if total < 5:
+        return None
+    threshold = max(2, int(total * 0.15))
+    owned = {r for r, c in counts.items() if c >= threshold}
+    return owned or None
+
+
+def _matches_owned_root(name: str, owned_roots: Optional[Set[str]]) -> bool:
+    if owned_roots is None:
+        return True
+    parts = name.split(".")
+    root = ".".join(parts[:2]) if len(parts) >= 2 else parts[0]
+    return root in owned_roots
 
 
 def evaluate_workspace_rules(
@@ -35,18 +105,33 @@ def evaluate_workspace_rules(
     workspace_root: str,
 ) -> Tuple[ModuleIR, List[Finding]]:
     """Evaluates cross-module dependency cycles and module_layers boundaries across multiple modules."""
-    pkg_to_mod: List[Tuple[str, str]] = []
-    for mod_name, ir in modules:
-        if ir.base_pkg:
-            pkg_to_mod.append((ir.base_pkg, mod_name))
-    # Longest base_package first for most-specific match
-    pkg_to_mod.sort(key=lambda item: len(item[0]), reverse=True)
+    fqn_to_mods: Dict[str, Set[str]] = defaultdict(set)
+    pkg_to_mods: Dict[str, Set[str]] = defaultdict(set)
 
     ws_ir = ModuleIR(target_dir=workspace_root, base_pkg="(workspace)")
     ws_ir.extra["analyzer"] = modules[0][1].extra.get("analyzer", "regex") if modules else "regex"
+
     for mod_name, ir in modules:
         ws_ir.subpackages.add(mod_name)
-        ws_ir.files.extend(ir.files)
+        owned_roots = _owned_namespace_roots(ir)
+        for fqn in ir.declared_fqns:
+            if _matches_owned_root(fqn, owned_roots):
+                fqn_to_mods[fqn].add(mod_name)
+        for pkg in ir.declared_packages:
+            if _matches_owned_root(pkg, owned_roots):
+                pkg_to_mods[pkg].add(mod_name)
+        # Preserve module name as FileMetrics.pkg so --changed-only matches module-cycle accurately!
+        for fm in ir.files:
+            ws_ir.files.append(
+                FileMetrics(
+                    path=fm.path,
+                    pkg=mod_name,
+                    top_name=fm.top_name,
+                    line_count=fm.line_count,
+                    cross_pkg_imports=fm.cross_pkg_imports,
+                    nested_count=fm.nested_count,
+                )
+            )
 
     adj: Dict[str, Set[str]] = defaultdict(set)
     edge_map: Dict[Tuple[str, str], List[ImportEdge]] = defaultdict(list)
@@ -54,9 +139,7 @@ def evaluate_workspace_rules(
     for src_mod, ir in modules:
         for edge in ir.external_imports:
             target = edge.raw_target or edge.dst_pkg
-            if not target:
-                continue
-            dst_mod = _match_module_by_import(target, pkg_to_mod)
+            dst_mod = _match_module_exact(target, fqn_to_mods, pkg_to_mods, src_mod, ir.declared_packages)
             if not dst_mod or dst_mod == src_mod:
                 continue
             adj[src_mod].add(dst_mod)
@@ -168,7 +251,6 @@ def evaluate_workspace_rules(
                 )
             )
 
-    # Apply severity overrides uniformly if any were set
     resolved: List[Finding] = []
     for f in findings:
         ov = cfg.rule_severities.get(f.rule)

@@ -1,6 +1,6 @@
 """Rule: api-type-leak - prevent public API signatures from exposing internal or package-private types."""
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from arch_gate.config import GateConfig
 from arch_gate.ir import Finding, ModuleIR, TopLevelTypeDecl, normalize_rel_path
@@ -10,15 +10,57 @@ def _is_internal_pkg(rel_pkg: str, internal_packages: List[str]) -> bool:
     for entry in internal_packages:
         if not entry:
             continue
-        if rel_pkg == entry or rel_pkg.startswith(entry + ".") or rel_pkg.endswith("." + entry) or (f".{entry}." in rel_pkg):
+        if (
+            rel_pkg == entry
+            or rel_pkg.startswith(entry + ".")
+            or rel_pkg.endswith("." + entry)
+            or (f".{entry}." in rel_pkg)
+        ):
             return True
     return False
 
 
+def _resolve_target_type(
+    tname: str,
+    owner: TopLevelTypeDecl,
+    file_imports: List[str],
+    top_by_name: Dict[str, List[TopLevelTypeDecl]],
+    top_by_fqn: Dict[str, TopLevelTypeDecl],
+) -> Optional[TopLevelTypeDecl]:
+    """Resolves a simple type name via explicit imports, same-package types, or wildcard imports."""
+    cands = top_by_name.get(tname)
+    if not cands:
+        return None
+    # 1. Explicit import `a.b.Type`
+    for imp in file_imports:
+        if not imp.endswith(".*") and imp.endswith("." + tname):
+            found = top_by_fqn.get(imp)
+            if found is not None:
+                return found
+    # 2. Same-file or same-package declaration (Java's own resolution order after explicit single-type import)
+    for c in cands:
+        if c.pkg == owner.pkg:
+            return c
+    # 3. Wildcard import `a.b.*`
+    for imp in file_imports:
+        if imp.endswith(".*"):
+            pkg_prefix = imp[:-2]
+            found = top_by_fqn.get(f"{pkg_prefix}.{tname}")
+            if found is not None:
+                return found
+    # 4. Unique candidate in module (for inline FQN references without import)
+    if len(cands) == 1:
+        return cands[0]
+    return None
+
+
 def check_api_type_leak(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
     top_by_name: Dict[str, List[TopLevelTypeDecl]] = {}
+    top_by_fqn: Dict[str, TopLevelTypeDecl] = {}
     for tt in ir.top_level_types:
         top_by_name.setdefault(tt.name, []).append(tt)
+        if tt.pkg:
+            top_by_fqn[f"{tt.pkg}.{tt.name}"] = tt
 
     owner_decl: Dict[Tuple[str, str], TopLevelTypeDecl] = {
         (tt.path, tt.name): tt for tt in ir.top_level_types
@@ -33,10 +75,10 @@ def check_api_type_leak(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
         owner = owner_decl.get((sig.path, sig.owner))
         if owner is None or owner.visibility != "public":
             continue
-        # Types living inside an internal package may freely expose sibling internal types
         if _is_internal_pkg(sig.owner_pkg, cfg.internal_packages):
             continue
 
+        file_imps = ir.file_imports.get(sig.path, [])
         slots = (
             ("return type", sig.return_types),
             ("parameter", sig.param_types),
@@ -44,11 +86,10 @@ def check_api_type_leak(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
         )
         for slot_name, type_names in slots:
             for tname in type_names:
-                cands = top_by_name.get(tname)
-                if not cands or len(cands) != 1:
+                if tname == sig.owner:
                     continue
-                target_type = cands[0]
-                if target_type.path == sig.path:
+                target_type = _resolve_target_type(tname, owner, file_imps, top_by_name, top_by_fqn)
+                if target_type is None:
                     continue
 
                 reason = ""

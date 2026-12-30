@@ -8,7 +8,7 @@ from typing import Dict, List, Set, Tuple
 def normalize_rel_path(path: str, base_dir: str) -> str:
     """Returns a portable POSIX path relative to base_dir for stable fingerprints."""
     try:
-        rel = os.path.relpath(path, base_dir)
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(base_dir))
     except ValueError:
         rel = path
     return rel.replace("\\", "/")
@@ -29,6 +29,13 @@ class Finding:
             return self.fingerprint
         norm_path = normalize_rel_path(self.path, base_dir) if base_dir else self.path.replace("\\", "/")
         return f"{self.rule}|{norm_path}|{self.message}"
+
+
+@dataclass(frozen=True)
+class ParseError:
+    path: str
+    line: int
+    message: str
 
 
 @dataclass(frozen=True)
@@ -66,6 +73,7 @@ class SymbolDecl:
     main_calls: int
     test_calls: int
     is_varargs: bool = False
+    param_types: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -121,6 +129,8 @@ class TopLevelTypeDecl:
     is_abstract: bool = False
     supertypes: Tuple[str, ...] = ()
     has_close_method: bool = False
+    close_refs: Tuple[str, ...] = ()
+    close_has_calls: bool = False
     is_functional_interface: bool = False
     main_impl_count: int = 0
     test_impl_count: int = 0
@@ -142,6 +152,9 @@ class ModuleIR:
     base_pkg: str
     files: List[FileMetrics] = field(default_factory=list)
     subpackages: Set[str] = field(default_factory=set)
+    declared_fqns: Set[str] = field(default_factory=set)
+    declared_packages: Set[str] = field(default_factory=set)
+    file_imports: Dict[str, List[str]] = field(default_factory=dict)
     edges: List[ImportEdge] = field(default_factory=list)
     external_imports: List[ImportEdge] = field(default_factory=list)
     type_edges: List[TypeEdge] = field(default_factory=list)
@@ -150,4 +163,5 @@ class ModuleIR:
     method_signatures: List[MethodSignatureDecl] = field(default_factory=list)
     nested_types: List[NestedTypeDecl] = field(default_factory=list)
     top_level_types: List[TopLevelTypeDecl] = field(default_factory=list)
+    parse_errors: List[ParseError] = field(default_factory=list)
     extra: Dict[str, object] = field(default_factory=dict)

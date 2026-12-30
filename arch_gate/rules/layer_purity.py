@@ -14,6 +14,34 @@ IO_IMPORT_PREFIXES = (
     "javax.sql.",
 )
 
+MUTABLE_FIELD_TYPES: Set[str] = {
+    "HashMap",
+    "LinkedHashMap",
+    "TreeMap",
+    "WeakHashMap",
+    "IdentityHashMap",
+    "ConcurrentHashMap",
+    "Hashtable",
+    "ArrayList",
+    "LinkedList",
+    "Vector",
+    "CopyOnWriteArrayList",
+    "HashSet",
+    "LinkedHashSet",
+    "TreeSet",
+    "CopyOnWriteArraySet",
+    "ArrayDeque",
+    "ConcurrentLinkedQueue",
+    "LinkedBlockingQueue",
+    "StringBuilder",
+    "StringBuffer",
+    "Date",
+    "AtomicReference",
+    "AtomicInteger",
+    "AtomicLong",
+    "AtomicBoolean",
+}
+
 
 def _traits_for_pkg(pkg: str, purity_map: dict) -> Set[str]:
     traits: Set[str] = set()
@@ -53,6 +81,10 @@ def check_layer_purity(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
             continue
         traits = _traits_for_pkg(fl.owner_pkg, cfg.layer_purity)
         rel = normalize_rel_path(fl.path, ir.target_dir)
+        type_parts = fl.type_name.split("=")
+        declared_type = type_parts[0]
+        init_type = type_parts[1] if len(type_parts) > 1 else ""
+
         if "stateless" in traits:
             key = ("stateless", fl.path, fl.owner, fl.name)
             if key not in seen:
@@ -68,23 +100,43 @@ def check_layer_purity(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
                         fingerprint=f"layer-purity|stateless|{rel}|{fl.owner}.{fl.name}",
                     )
                 )
-        elif "immutable" in traits and not fl.is_final:
-            key = ("immutable", fl.path, fl.owner, fl.name)
-            if key not in seen:
-                seen.add(key)
-                findings.append(
-                    Finding(
-                        rule="layer-purity",
-                        severity="ERROR",
-                        path=fl.path,
-                        line=fl.line,
-                        message=f"Layer `{fl.owner_pkg}` requires `immutable`, found non-final field `{fl.owner}.{fl.name}`",
-                        hint="Mark the field `private final` or convert the type to a Java `record`.",
-                        fingerprint=f"layer-purity|immutable|{rel}|{fl.owner}.{fl.name}",
+        elif "immutable" in traits:
+            if not fl.is_final:
+                key = ("immutable", fl.path, fl.owner, fl.name)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        Finding(
+                            rule="layer-purity",
+                            severity="ERROR",
+                            path=fl.path,
+                            line=fl.line,
+                            message=f"Layer `{fl.owner_pkg}` requires `immutable`, found non-final field `{fl.owner}.{fl.name}`",
+                            hint="Mark the field `private final` or convert the type to a Java `record`.",
+                            fingerprint=f"layer-purity|immutable|{rel}|{fl.owner}.{fl.name}",
+                        )
                     )
-                )
+            elif declared_type in MUTABLE_FIELD_TYPES or init_type in MUTABLE_FIELD_TYPES:
+                key = ("immutable-mutable-type", fl.path, fl.owner, fl.name)
+                if key not in seen:
+                    seen.add(key)
+                    shown = init_type or declared_type
+                    findings.append(
+                        Finding(
+                            rule="layer-purity",
+                            severity="ERROR",
+                            path=fl.path,
+                            line=fl.line,
+                            message=(
+                                f"Layer `{fl.owner_pkg}` requires `immutable`, found mutable container "
+                                f"`{shown}` in final field `{fl.owner}.{fl.name}`"
+                            ),
+                            hint="Use an unmodifiable collection (`List.copyOf`/`Map.copyOf`) or immutable value type.",
+                            fingerprint=f"layer-purity|immutable-mutable|{rel}|{fl.owner}.{fl.name}",
+                        )
+                    )
 
-    # 3. no-io check on external imports
+    # 3. no-io check on external imports & inline FQNs
     for edge in ir.external_imports:
         traits = _traits_for_pkg(edge.src_pkg, cfg.layer_purity)
         if "no-io" not in traits:
@@ -103,7 +155,7 @@ def check_layer_purity(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
                 severity="ERROR",
                 path=edge.path,
                 line=edge.line,
-                message=f"Layer `{edge.src_pkg}` requires `no-io`, found import `{target}`",
+                message=f"Layer `{edge.src_pkg}` requires `no-io`, found reference `{target}`",
                 hint="Keep domain/model layers free of I/O, network, and SQL dependencies.",
                 fingerprint=f"layer-purity|no-io|{rel}|{target}",
             )

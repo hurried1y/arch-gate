@@ -18,15 +18,16 @@ Key capabilities:
 
 `arch-gate` requires **Python 3.9+** with zero third-party runtime dependencies and provides two Java backends:
 
-- **`javac-ast` (`--analyzer auto`, default when JDK 17+ is available)**: Parses sources via the JDK's built-in `javax.tools.JavaCompiler` (`JavacTask.parse()` + `TreePathScanner`) with `-proc:none -implicit:none` and an empty classpath. The extractor is compiled once and cached in the OS temp directory. Supports Java 17+ `record` types, text blocks, varargs, multi-annotation `@Override`, parameterized annotations, `super(...)` constructor calls, and inline fully-qualified type references.
-- **`regex` (`--analyzer regex`, automatic fallback without JDK 17+)**: Pure Python standard-library parser with no JDK requirement.
+- **`javac-ast` (`--analyzer auto`, default when JDK 17+ is available)**: Parses sources via the JDK's built-in `javax.tools.JavaCompiler` (`JavacTask.parse()` + `TreePathScanner`) with `-proc:none -implicit:none` and an empty classpath. Extracts scoped receiver/argument types, fields, signatures, and `close()` references in a single JVM pass across workspace modules, caching per-file AST results by content SHA-256 (`--no-cache` to bypass). Java syntax parse errors are surfaced as `syntax-error` (`ERROR`).
+- **`regex` (`--analyzer regex`, automatic fallback when JDK 17+ is not on `PATH`)**: Single-pass pure Python standard-library parser with no JDK requirement.
 
-### Benchmark (104 files, 8 subpackages, Apple Silicon, warm cache)
+### Benchmark (Apple Silicon)
 
-| Backend | Files | Subpackages | Elapsed | Build Dependencies |
-| --- | ---: | ---: | ---: | --- |
-| `javac-ast` (JDK 17 `TreePathScanner`) | 104 | 8 | **0.19s** | None (JDK only) |
-| `regex` (Python stdlib) | 104 | 8 | **0.10s** | None |
+| Scope | Backend | Modules | Production Files | Cold | Warm Cache |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Synthetic layered module | `javac-ast` | 1 | 104 | 0.19s | 0.11s |
+| Multi-module Java workspace | `javac-ast` | 47 | 1,193 | **2.45s** | **0.68s** |
+| Single module (no JDK) | `regex` | 1 | 181 | **1.69s** | — |
 
 ## Installation
 
@@ -109,7 +110,7 @@ layer_purity:
 
 ### 2. Multi-module workspaces
 
-Pass multiple directories, point at a workspace root containing `*/src/main/java` submodules, or list `modules:` in `.arch-gate.yml`. Workspace runs evaluate both per-module rules and cross-module `module-cycle` / `module-boundary` rules:
+Pass multiple directories, point at a workspace root containing nested `**/src/main/java` submodules, or list `modules:` in `.arch-gate.yml`. Workspace runs parse all modules in a single pass, merge cross-module production calls and references, resolve inter-module edges via exact declared FQN indexing, and evaluate `module-cycle` / `module-boundary` rules:
 
 ```bash
 arch-gate path/to/workspace --strict
@@ -157,6 +158,7 @@ arch-gate examples/order-service --format mermaid
 
 | Rule ID | Default Severity | Description |
 | --- | --- | --- |
+| `syntax-error` | `ERROR` | Java syntax parse errors reported by `javac` so broken files cannot silently pass `--strict`. |
 | `module-cycle` | `ERROR` | Cross-module circular dependencies in multi-module workspaces (Tarjan SCC) with cheapest edges to cut. |
 | `module-boundary` | `ERROR` | Cross-module imports violating `module_layers:` in the workspace `.arch-gate.yml`. |
 | `package-cycle` | `ERROR` | Subpackage circular dependencies (Tarjan SCC) with cheapest import edges to cut. |

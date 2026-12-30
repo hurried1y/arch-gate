@@ -9,7 +9,7 @@ import time
 from typing import List, Optional, Set, Tuple
 
 from arch_gate import __version__
-from arch_gate.analyzers.java import analyze_java_module
+from arch_gate.analyzers.java import analyze_java_workspace
 from arch_gate.config import (
     DEFAULT_BASELINE_NAME,
     GateConfig,
@@ -32,11 +32,23 @@ from arch_gate.ir import Finding, ModuleIR
 from arch_gate.rules import evaluate_all_rules
 from arch_gate.rules.workspace import evaluate_workspace_rules, infer_module_name
 
+PRUNED_WALK_DIRS = {
+    ".git",
+    ".idea",
+    ".venv",
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "out",
+    "target",
+}
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arch-gate",
-        description="Zero-build-dependency cross-file architecture gate for Java modules and AI agents.",
+        description="Zero-build-dependency cross-file architecture gate for Java modules.",
     )
     parser.add_argument(
         "target_dirs",
@@ -50,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Java analyzer backend: auto (JDK 17+ javac AST -> regex fallback), ast, or regex",
     )
+    parser.add_argument("--no-cache", action="store_true", help="Disable per-file AST cache")
     parser.add_argument("--base-package", default="", help="Override base package name")
     parser.add_argument("--max-lines", type=int, default=None, help="Override class line count warning threshold")
     parser.add_argument("--max-fan-out", type=int, default=None, help="Override cross-subpackage fan-out threshold")
@@ -86,8 +99,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _discover_nested_submodules(root_dir: str) -> List[str]:
+    """Recursively discovers all `**/src/main/java` module roots under root_dir."""
+    found: List[str] = []
+    for dirpath, dirnames, _ in os.walk(root_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in PRUNED_WALK_DIRS and not d.startswith("."))
+        cand = os.path.join(dirpath, "src", "main", "java")
+        if os.path.isdir(cand):
+            found.append(os.path.abspath(cand))
+            # Do not descend into `src` of a discovered module, but still inspect sibling nested modules
+            if "src" in dirnames:
+                dirnames.remove("src")
+    return sorted(set(found))
+
+
 def _expand_targets(raw_targets: List[str], explicit_config: Optional[str]) -> List[str]:
-    """Expands workspace roots containing .arch-gate.yml `modules:` or `*/src/main/java` submodules."""
+    """Expands workspace roots containing .arch-gate.yml `modules:` or nested `**/src/main/java` submodules."""
     expanded: List[str] = []
     for raw in raw_targets:
         abs_dir = os.path.abspath(raw)
@@ -108,16 +135,14 @@ def _expand_targets(raw_targets: List[str], explicit_config: Optional[str]) -> L
             expanded.append(direct_main)
             continue
 
-        submodules = sorted(
-            os.path.abspath(p)
-            for p in glob.glob(os.path.join(abs_dir, "*", "src", "main", "java"))
-            if os.path.isdir(p)
-        )
         has_direct_java = bool(glob.glob(os.path.join(abs_dir, "*.java")))
-        if len(submodules) >= 1 and not has_direct_java and "src/main/java" not in abs_dir.replace("\\", "/"):
-            expanded.extend(submodules)
-        else:
-            expanded.append(abs_dir)
+        if not has_direct_java and "src/main/java" not in abs_dir.replace("\\", "/"):
+            submodules = _discover_nested_submodules(abs_dir)
+            if submodules:
+                expanded.extend(submodules)
+                continue
+
+        expanded.append(abs_dir)
     return expanded
 
 
@@ -133,40 +158,6 @@ def _apply_cli_overrides(cfg: GateConfig, args: argparse.Namespace) -> GateConfi
     if args.max_nested_types is not None:
         cfg.max_nested_types = args.max_nested_types
     return cfg
-
-
-def _analyze_one(
-    target_dir: str,
-    args: argparse.Namespace,
-    baseline_fps: Set[str],
-    changed_files: Optional[Set[str]],
-    cwd: str,
-    multi_module: bool = False,
-) -> Tuple[ModuleIR, List[Finding], List[Finding], int, int]:
-    config_path = discover_config_path(target_dir, args.config)
-    cfg = _apply_cli_overrides(load_config(config_path), args)
-    ir = analyze_java_module(
-        target_dir,
-        base_package=cfg.base_package,
-        ignore_paths=cfg.ignore_paths,
-        analyzer=cfg.analyzer,
-    )
-    all_findings = evaluate_all_rules(ir, cfg)
-    mod_prefix = rel_path(ir.target_dir, cwd) + "|" if multi_module else ""
-    after_baseline = [
-        f
-        for f in all_findings
-        if f.effective_fingerprint(ir.target_dir) not in baseline_fps
-        and (not mod_prefix or (mod_prefix + f.effective_fingerprint(ir.target_dir)) not in baseline_fps)
-    ]
-    suppressed = len(all_findings) - len(after_baseline)
-
-    diff_filtered = 0
-    active_findings = after_baseline
-    if changed_files is not None:
-        active_findings = filter_findings_by_changed_files(ir, after_baseline, changed_files)
-        diff_filtered = len(after_baseline) - len(active_findings)
-    return ir, all_findings, active_findings, suppressed, diff_filtered
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -195,21 +186,49 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"arch-gate: {exc}", file=sys.stderr)
             return 2
 
+    # Load per-module configs up front and run ONE unified workspace analysis pass
+    per_target_cfgs: List[GateConfig] = []
+    module_specs: List[Tuple[str, str, Optional[List[str]]]] = []
+    for target_dir in targets:
+        cfg_path = discover_config_path(target_dir, args.config)
+        cfg = _apply_cli_overrides(load_config(cfg_path), args)
+        per_target_cfgs.append(cfg)
+        module_specs.append((target_dir, cfg.base_package, cfg.ignore_paths))
+
+    analyzer_mode = args.analyzer or (per_target_cfgs[0].analyzer if per_target_cfgs else "auto")
+    try:
+        all_irs = analyze_java_workspace(
+            module_specs,
+            analyzer=analyzer_mode,
+            use_cache=not args.no_cache,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"arch-gate: {exc}", file=sys.stderr)
+        return 2
+
     results: List[Tuple[ModuleIR, List[Finding], List[Finding], int, int]] = []
     multi_module = len(targets) > 1
-    for target_dir in targets:
-        try:
-            entry = _analyze_one(target_dir, args, baseline_fps, changed_files, cwd, multi_module=multi_module)
-        except (RuntimeError, ValueError) as exc:
-            print(f"arch-gate: {exc}", file=sys.stderr)
-            return 2
-        ir = entry[0]
-        if not ir.files:
+    for ir, cfg in zip(all_irs, per_target_cfgs):
+        if not ir.files and not ir.parse_errors:
             if len(targets) == 1:
-                print(f"arch-gate: no .java files found under {target_dir}", file=sys.stderr)
+                print(f"arch-gate: no .java files found under {ir.target_dir}", file=sys.stderr)
                 return 2
             continue
-        results.append(entry)
+        all_findings = evaluate_all_rules(ir, cfg)
+        mod_prefix = rel_path(ir.target_dir, cwd) + "|" if multi_module else ""
+        after_baseline = [
+            f
+            for f in all_findings
+            if f.effective_fingerprint(ir.target_dir) not in baseline_fps
+            and (not mod_prefix or (mod_prefix + f.effective_fingerprint(ir.target_dir)) not in baseline_fps)
+        ]
+        suppressed = len(all_findings) - len(after_baseline)
+        diff_filtered = 0
+        active_findings = after_baseline
+        if changed_files is not None:
+            active_findings = filter_findings_by_changed_files(ir, after_baseline, changed_files)
+            diff_filtered = len(after_baseline) - len(active_findings)
+        results.append((ir, all_findings, active_findings, suppressed, diff_filtered))
 
     if not results:
         print("arch-gate: no .java files found in any target module", file=sys.stderr)

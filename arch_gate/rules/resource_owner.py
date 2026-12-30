@@ -1,4 +1,4 @@
-"""Rule: unclosed-resource-owner - flag classes holding Closeable fields without AutoCloseable/close()."""
+"""Rule: unclosed-resource-owner - flag classes holding Closeable fields without proper close() handling."""
 
 from typing import Dict, List, Set, Tuple
 
@@ -77,10 +77,30 @@ def check_unclosed_resource_owners(ir: ModuleIR) -> List[Finding]:
         owner = owner_map.get((fl.path, fl.owner))
         if owner is None or owner.kind != "class" or owner.is_abstract:
             continue
-        if owner.name in closeable_types or owner.has_close_method:
-            continue
 
         rel = normalize_rel_path(fl.path, ir.target_dir)
+        if owner.has_close_method:
+            # Flag an empty close() body that performs no calls and never touches the resource field
+            if not owner.close_has_calls and fl.name not in owner.close_refs:
+                findings.append(
+                    Finding(
+                        rule="unclosed-resource-owner",
+                        severity="WARN",
+                        path=fl.path,
+                        line=fl.line,
+                        message=(
+                            f"Class `{fl.owner}` defines an empty `close()` that does not release "
+                            f"Closeable field `{fl.name}` (`{base_type}`)"
+                        ),
+                        hint=f"Close `{fl.name}` inside `{fl.owner}.close()`.",
+                        fingerprint=f"unclosed-resource-owner|empty-close|{rel}|{fl.owner}.{fl.name}",
+                    )
+                )
+            continue
+
+        if owner.name in closeable_types:
+            continue
+
         findings.append(
             Finding(
                 rule="unclosed-resource-owner",
