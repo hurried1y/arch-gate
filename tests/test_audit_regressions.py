@@ -391,5 +391,132 @@ public class ObTask { MySqlTask task; }
             self.assertNotIn("module-cycle", ws_rules)
 
 
+    @unittest.skipUnless(is_jdk_ast_available(), "JDK 17+ required for FQN receiver disambiguation")
+    def test_same_simple_name_classes_in_different_packages_do_not_interfere(self):
+        """Reproduces demo.left.Helper vs demo.right.Helper false positive AND false negative."""
+        with tempfile.TemporaryDirectory() as tmp:
+            main_base = os.path.join(tmp, "src", "main", "java")
+            test_base = os.path.join(tmp, "src", "test", "java")
+
+            write_text(
+                os.path.join(main_base, "demo", "left", "Helper.java"),
+                "package demo.left;\npublic class Helper { public static void checkOrder(int n) {} }\n",
+            )
+            write_text(
+                os.path.join(main_base, "demo", "right", "Helper.java"),
+                "package demo.right;\npublic class Helper { public static void checkOrder(int n) {} }\n",
+            )
+            write_text(
+                os.path.join(test_base, "demo", "left", "LeftTest.java"),
+                "package demo.left;\nclass LeftTest { void test() { Helper.checkOrder(1); } }\n",
+            )
+
+            # Case 1: only left.Helper called in test -> right.Helper must NOT be falsely flagged
+            res1 = run_cli(main_base, "--analyzer", "ast", "--format", "json")
+            hits1 = [f["path"] for f in json.loads(res1.stdout)["findings"] if f["rule"] == "test-only-api"]
+            self.assertEqual(len(hits1), 1, hits1)
+            self.assertTrue(hits1[0].endswith("demo/left/Helper.java"), hits1)
+
+            # Case 2: add production caller for right.Helper -> left.Helper MUST still be flagged!
+            write_text(
+                os.path.join(main_base, "demo", "right", "Caller.java"),
+                "package demo.right;\nclass Caller { void call() { Helper.checkOrder(1); } }\n",
+            )
+            res2 = run_cli(main_base, "--analyzer", "ast", "--format", "json")
+            hits2 = [f["path"] for f in json.loads(res2.stdout)["findings"] if f["rule"] == "test-only-api"]
+            self.assertEqual(len(hits2), 1, hits2)
+            self.assertTrue(hits2[0].endswith("demo/left/Helper.java"), hits2)
+
+    def test_adding_unrelated_classes_never_hides_module_boundary_violation(self):
+        """Reproduces 15% namespace heuristic dropping com.api.B after adding 4 org.lib.C* classes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            write_text(os.path.join(tmp, ".arch-gate.yml"), "module_layers:\n  client: []\n")
+            client = os.path.join(tmp, "client", "src", "main", "java")
+            lib = os.path.join(tmp, "lib", "src", "main", "java")
+
+            write_text(
+                os.path.join(client, "org", "client", "A.java"),
+                "package org.client;\nimport com.api.B;\npublic class A { B b; }\n",
+            )
+            write_text(
+                os.path.join(lib, "com", "api", "B.java"),
+                "package com.api;\npublic class B {}\n",
+            )
+            for i in range(6):
+                write_text(
+                    os.path.join(lib, "org", "lib", f"C{i}.java"),
+                    f"package org.lib;\npublic class C{i} {{}}\n",
+                )
+
+            res = run_cli(tmp, "--format", "json", "--strict")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            ws_rules = [f["rule"] for f in json.loads(res.stdout)["workspace"]["findings"]]
+            self.assertIn("module-boundary", ws_rules)
+
+    def test_close_with_logging_and_ctor_injected_mutated_list_and_single_line_leak(self):
+        """Reproduces close() printing without closing field, constructor-injected mutated List, and single-line leak."""
+        with tempfile.TemporaryDirectory() as tmp:
+            main_base = os.path.join(tmp, "src", "main", "java", "com", "r2")
+            cfg_path = os.path.join(tmp, ".arch-gate.yml")
+            write_text(cfg_path, "base_package: com.r2\nlayer_purity:\n  model: [immutable]\n")
+
+            # close() only logs, never touches input -> must WARN
+            write_text(
+                os.path.join(main_base, "io", "LoggingCloser.java"),
+                """package com.r2.io;
+import java.io.InputStream;
+public class LoggingCloser implements AutoCloseable {
+    private InputStream input;
+    public void close() { System.out.println("done"); }
+}
+""",
+            )
+            # close() delegates to helper that touches input -> must PASS (in AST)
+            write_text(
+                os.path.join(main_base, "io", "HelperCloser.java"),
+                """package com.r2.io;
+import java.io.InputStream;
+public class HelperCloser implements AutoCloseable {
+    private InputStream input;
+    public void close() { cleanup(); }
+    private void cleanup() throws Exception { input.close(); }
+}
+""",
+            )
+            # Constructor-injected final List mutated via items.add(...) -> must FAIL immutable
+            write_text(
+                os.path.join(main_base, "model", "MutableInjectedUser.java"),
+                """package com.r2.model;
+import java.util.List;
+public final class MutableInjectedUser {
+    private final List<String> items;
+    public MutableInjectedUser(List<String> names) { this.items = names; }
+    public void add(String name) { items.add(name); }
+}
+""",
+            )
+            # Single-line class + method exposing package-private Hidden -> must FAIL in BOTH ast & regex
+            write_text(
+                os.path.join(main_base, "api", "OneLineApi.java"),
+                "package com.r2.api; public class OneLineApi { public Hidden get() { return null; } } class Hidden {}\n",
+            )
+
+            for mode in self._modes():
+                res = run_cli(main_base, "--config", cfg_path, "--analyzer", mode, "--format", "json", "--strict")
+                self.assertEqual(res.returncode, 1, f"mode={mode}: {res.stdout}\n{res.stderr}")
+                findings = json.loads(res.stdout)["findings"]
+
+                res_msgs = [f["message"] for f in findings if f["rule"] == "unclosed-resource-owner"]
+                self.assertTrue(any("LoggingCloser" in m for m in res_msgs), f"mode={mode}: {res_msgs}")
+                if mode == "ast":
+                    self.assertFalse(any("HelperCloser" in m for m in res_msgs), f"mode={mode}: {res_msgs}")
+
+                purity_msgs = [f["message"] for f in findings if f["rule"] == "layer-purity"]
+                self.assertTrue(any("MutableInjectedUser.items" in m for m in purity_msgs), f"mode={mode}: {purity_msgs}")
+
+                leak_msgs = [f["message"] for f in findings if f["rule"] == "api-type-leak"]
+                self.assertTrue(any("OneLineApi" in m and "Hidden" in m for m in leak_msgs), f"mode={mode}: {leak_msgs}")
+
+
 if __name__ == "__main__":
     unittest.main()

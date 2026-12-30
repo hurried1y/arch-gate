@@ -80,8 +80,8 @@ def check_unclosed_resource_owners(ir: ModuleIR) -> List[Finding]:
 
         rel = normalize_rel_path(fl.path, ir.target_dir)
         if owner.has_close_method:
-            # Flag an empty close() body that performs no calls and never touches the resource field
-            if not owner.close_has_calls and fl.name not in owner.close_refs:
+            if fl.name not in owner.close_refs:
+                kind_msg = "an empty `close()`" if (not owner.close_has_calls and not owner.close_refs) else "`close()`"
                 findings.append(
                     Finding(
                         rule="unclosed-resource-owner",
@@ -89,11 +89,11 @@ def check_unclosed_resource_owners(ir: ModuleIR) -> List[Finding]:
                         path=fl.path,
                         line=fl.line,
                         message=(
-                            f"Class `{fl.owner}` defines an empty `close()` that does not release "
+                            f"Class `{fl.owner}` defines {kind_msg} that does not release "
                             f"Closeable field `{fl.name}` (`{base_type}`)"
                         ),
                         hint=f"Close `{fl.name}` inside `{fl.owner}.close()`.",
-                        fingerprint=f"unclosed-resource-owner|empty-close|{rel}|{fl.owner}.{fl.name}",
+                        fingerprint=f"unclosed-resource-owner|unreleased-close|{rel}|{fl.owner}.{fl.name}",
                     )
                 )
             continue

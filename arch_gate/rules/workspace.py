@@ -73,30 +73,14 @@ def _match_module_exact(
     return None
 
 
-def _owned_namespace_roots(ir: ModuleIR) -> Optional[Set[str]]:
-    """Identifies a module's primary 2-segment package roots to ignore 1-off patched/shaded third-party overrides."""
-    if len(ir.files) < 5:
-        return None
-    counts: Dict[str, int] = defaultdict(int)
-    for tt in ir.top_level_types:
-        if tt.pkg:
-            parts = tt.pkg.split(".")
-            root = ".".join(parts[:2]) if len(parts) >= 2 else parts[0]
-            counts[root] += 1
-    total = sum(counts.values())
-    if total < 5:
-        return None
-    threshold = max(2, int(total * 0.15))
-    owned = {r for r, c in counts.items() if c >= threshold}
-    return owned or None
-
-
-def _matches_owned_root(name: str, owned_roots: Optional[Set[str]]) -> bool:
-    if owned_roots is None:
-        return True
-    parts = name.split(".")
-    root = ".".join(parts[:2]) if len(parts) >= 2 else parts[0]
-    return root in owned_roots
+def _is_ignored_workspace_pkg(name: str, ignored_prefixes: List[str]) -> bool:
+    for prefix in ignored_prefixes:
+        if not prefix:
+            continue
+        p = prefix.rstrip(".")
+        if name == p or name.startswith(p + "."):
+            return True
+    return False
 
 
 def evaluate_workspace_rules(
@@ -113,12 +97,11 @@ def evaluate_workspace_rules(
 
     for mod_name, ir in modules:
         ws_ir.subpackages.add(mod_name)
-        owned_roots = _owned_namespace_roots(ir)
         for fqn in ir.declared_fqns:
-            if _matches_owned_root(fqn, owned_roots):
+            if not _is_ignored_workspace_pkg(fqn, cfg.ignore_workspace_packages):
                 fqn_to_mods[fqn].add(mod_name)
         for pkg in ir.declared_packages:
-            if _matches_owned_root(pkg, owned_roots):
+            if not _is_ignored_workspace_pkg(pkg, cfg.ignore_workspace_packages):
                 pkg_to_mods[pkg].add(mod_name)
         # Preserve module name as FileMetrics.pkg so --changed-only matches module-cycle accurately!
         for fm in ir.files:

@@ -1,4 +1,4 @@
-"""Zero-build-dependency JDK javac TreePathScanner backend with per-file cache and workspace analysis."""
+"""Zero-build-dependency JDK javac TreePathScanner backend with per-file cache and FQN workspace analysis."""
 
 from collections import defaultdict
 import glob
@@ -223,6 +223,10 @@ def _resolve_subpackage(qualified: str, base_pkg: str, subpackages: Set[str]) ->
     return None
 
 
+def _make_fqn(pkg: str, name: str) -> str:
+    return f"{pkg}.{name}" if pkg else name
+
+
 def _extract_facts_batch(
     scoped_paths: List[Tuple[str, str]],
     use_cache: bool = True,
@@ -235,7 +239,7 @@ def _extract_facts_batch(
     cache_root = _file_cache_dir(digest)
 
     cached_facts: List[dict] = []
-    misses: List[Tuple[str, str, str]] = []  # (scope, path, content_hash)
+    misses: List[Tuple[str, str, str]] = []
     seen_paths: Set[str] = set()
 
     for scope, path in scoped_paths:
@@ -315,7 +319,6 @@ def _arg_type_compatible(arg_t: str, param_t: str, subtypes_map: Dict[str, Set[s
         return True
     if arg_t in NUMERIC_ORDER and param_t in NUMERIC_ORDER:
         return NUMERIC_ORDER[arg_t] <= NUMERIC_ORDER[param_t]
-    # Primitive arrays must match element type exactly (int[] != boolean[])
     if arg_t.endswith("[]") or param_t.endswith("[]"):
         if not (arg_t.endswith("[]") and param_t.endswith("[]")):
             return param_t in TOP_COMPAT_TYPES or len(param_t) == 1
@@ -324,22 +327,17 @@ def _arg_type_compatible(arg_t: str, param_t: str, subtypes_map: Dict[str, Set[s
         if a_base in PRIMITIVES or p_base in PRIMITIVES:
             return arg_t == param_t
         return True
-    # Primitive vs reference (non-boxing) mismatch
     if arg_t in PRIMITIVES and param_t not in PRIMITIVES:
         return param_t in TOP_COMPAT_TYPES or len(param_t) == 1
     if param_t in PRIMITIVES and arg_t not in PRIMITIVES:
         return False
-    # Generic type parameter (T, E, K, V) or top-level Object
     if len(param_t) == 1 and param_t.isupper():
         return True
     if param_t in TOP_COMPAT_TYPES:
         return True
-    # Subtype compatibility
     if arg_t in subtypes_map.get(param_t, ()):
         return True
-    # Reference types from external libs may share inheritance we cannot see without classpath
     if arg_t not in PRIMITIVES and param_t not in PRIMITIVES:
-        # Distinguish obvious standard library mismatches (e.g. String vs Integer)
         if arg_t == "String" and param_t in ("Integer", "Long", "Double", "Float", "Boolean", "Byte", "Short", "Character"):
             return False
         return True
@@ -348,23 +346,23 @@ def _arg_type_compatible(arg_t: str, param_t: str, subtypes_map: Dict[str, Set[s
 
 def _match_method_call_sites(
     sites_map: Dict[str, int],
-    owner: str,
+    owner_fqn: str,
     owner_subtypes: Set[str],
     decl_arity: int,
     is_varargs: bool,
     param_sig_types: List[str],
     has_same_arity_overload: bool,
     unique_owner_for_name: bool,
-    subtypes_map: Dict[str, Set[str]],
+    subtypes_simple_map: Dict[str, Set[str]],
     conservative: bool,
 ) -> int:
-    """Matches structured call sites ('receiver|arity|argTypesCsv') against a method declaration."""
+    """Matches structured call sites ('receiverFqn|arity|argTypesCsv') against a method declaration."""
     total = 0
     for key, cnt in sites_map.items():
         parts = key.split("|", 2)
         if len(parts) != 3:
             continue
-        receiver, ar_s, args_csv = parts
+        receiver_fqn, ar_s, args_csv = parts
         arity = int(ar_s)
         if is_varargs:
             if arity < max(0, decl_arity - 1):
@@ -372,16 +370,14 @@ def _match_method_call_sites(
         elif arity != decl_arity:
             continue
 
-        # Receiver check
-        if receiver:
-            if receiver != owner and receiver not in owner_subtypes:
+        # Exact FQN receiver check (separates demo.left.Helper vs demo.right.Helper)
+        if receiver_fqn:
+            if receiver_fqn != owner_fqn and receiver_fqn not in owner_subtypes:
                 continue
         else:
-            # Unknown receiver (e.g., chained call): conservative in main, cautious in test
             if not conservative and not unique_owner_for_name:
                 continue
 
-        # Parameter type check (critical for same-arity overloads)
         if arity > 0 and param_sig_types:
             arg_types = args_csv.split(",") if args_csv else [""] * arity
             compatible = True
@@ -394,42 +390,236 @@ def _match_method_call_sites(
                 pt = param_sig_types[i]
                 if at:
                     any_known_arg = True
-                if not _arg_type_compatible(at, pt, subtypes_map):
+                if not _arg_type_compatible(at, pt, subtypes_simple_map):
                     compatible = False
                     break
             if not compatible:
                 continue
             if has_same_arity_overload and not conservative and not any_known_arg:
-                # Ambiguous test call with unknown argument types must not falsely blame every overload
                 continue
 
         total += cnt
     return total
 
 
-def _build_subtypes_closure(all_facts: List[dict]) -> Dict[str, Set[str]]:
-    """Computes transitive subtype closure: supertype -> set of all direct/indirect subtypes."""
-    direct: Dict[str, Set[str]] = defaultdict(set)
-    for f in all_facts:
-        for t in f.get("top_types", ()):
-            for sup in t.get("supertypes", ()):
-                direct[sup].add(t["name"])
-        for nt in f.get("nested_types", ()):
-            for sup in nt.get("supertypes", ()):
-                direct[sup].add(nt["name"])
+def _resolve_type_fqn(
+    simple_name: str,
+    file_pkg: str,
+    imports: List[dict],
+    qualified_refs: Dict[str, int],
+    declared_fqns: Set[str],
+    fqns_by_simple: Dict[str, Set[str]],
+    nested_by_pkg_simple: Dict[Tuple[str, str], Set[str]],
+) -> str:
+    """Resolves a simple type name within a file's package/import scope to its FQN."""
+    if not simple_name:
+        return ""
+    if "." in simple_name:
+        return simple_name
 
-    closure: Dict[str, Set[str]] = {}
-    for sup in list(direct.keys()):
-        visited: Set[str] = set()
-        stack = list(direct[sup])
-        while stack:
-            cur = stack.pop()
-            if cur in visited:
-                continue
-            visited.add(cur)
-            stack.extend(direct.get(cur, ()))
-        closure[sup] = visited
-    return closure
+    # 1. Explicit single-type import (including nested imports like `import a.b.Outer.Inner;`)
+    for imp in imports:
+        target = imp["target"]
+        if target.endswith(".*"):
+            continue
+        if not imp.get("static"):
+            if target.endswith("." + simple_name):
+                return target
+        else:
+            # Static import `a.b.Owner.member` -> resolves `Owner`
+            parts = target.split(".")
+            if len(parts) >= 2 and parts[-2] == simple_name:
+                return ".".join(parts[:-1])
+
+    # 2. Inline qualified reference inside the same file (e.g. `demo.left.Helper.foo()`)
+    for qname in qualified_refs:
+        if qname.endswith("." + simple_name):
+            if qname in declared_fqns:
+                return qname
+            # Could also be `Outer.Inner` where `Outer` resolves in this file
+            parts = qname.split(".")
+            if len(parts) == 2:
+                outer_fqn = _resolve_type_fqn(
+                    parts[0], file_pkg, imports, {}, declared_fqns, fqns_by_simple, nested_by_pkg_simple
+                )
+                cand = f"{outer_fqn}.{parts[1]}" if outer_fqn else ""
+                if cand in declared_fqns:
+                    return cand
+
+    # 3. Same-package top-level type
+    if file_pkg:
+        same_pkg_fqn = f"{file_pkg}.{simple_name}"
+        if same_pkg_fqn in declared_fqns:
+            return same_pkg_fqn
+        nested_cands = nested_by_pkg_simple.get((file_pkg, simple_name))
+        if nested_cands and len(nested_cands) == 1:
+            return next(iter(nested_cands))
+
+    # 4. Wildcard import `a.b.*`
+    for imp in imports:
+        target = imp["target"]
+        if target.endswith(".*"):
+            prefix = target[:-2]
+            cand = f"{prefix}.{simple_name}"
+            if cand in declared_fqns:
+                return cand
+            nested_cands = nested_by_pkg_simple.get((prefix, simple_name))
+            if nested_cands and len(nested_cands) == 1:
+                return next(iter(nested_cands))
+
+    # 5. Unique type across the workspace (for unimported indirect references)
+    cands = fqns_by_simple.get(simple_name)
+    if cands and len(cands) == 1:
+        return next(iter(cands))
+
+    # Ambiguous or external simple name
+    if cands and len(cands) > 1:
+        return ""
+    return simple_name
+
+
+def _build_global_state(all_facts: List[dict]) -> dict:
+    # Pass 0: Index all declared FQNs across the entire workspace
+    declared_fqns: Set[str] = set()
+    fqns_by_simple: Dict[str, Set[str]] = defaultdict(set)
+    nested_by_pkg_simple: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+
+    for f in all_facts:
+        pkg = f["pkg"]
+        for t in f.get("top_types", ()):
+            fqn = _make_fqn(pkg, t["name"])
+            declared_fqns.add(fqn)
+            fqns_by_simple[t["name"]].add(fqn)
+        for nt in f.get("nested_types", ()):
+            if nt["owner"]:
+                fqn = _make_fqn(pkg, f"{nt['owner']}.{nt['name']}")
+                declared_fqns.add(fqn)
+                fqns_by_simple[nt["name"]].add(fqn)
+                if pkg:
+                    nested_by_pkg_simple[(pkg, nt["name"])].add(fqn)
+
+    def resolve_in_file(f: dict, name: str) -> str:
+        return _resolve_type_fqn(
+            name,
+            f["pkg"],
+            f["imports"],
+            f.get("qualified_refs", {}),
+            declared_fqns,
+            fqns_by_simple,
+            nested_by_pkg_simple,
+        )
+
+    # Pass 1: Build FQN & simple subtype closures
+    direct_fqn: Dict[str, Set[str]] = defaultdict(set)
+    direct_simple: Dict[str, Set[str]] = defaultdict(set)
+    for f in all_facts:
+        pkg = f["pkg"]
+        for t in f.get("top_types", ()):
+            sub_fqn = _make_fqn(pkg, t["name"])
+            for sup in t.get("supertypes", ()):
+                sup_fqn = resolve_in_file(f, sup)
+                if sup_fqn:
+                    direct_fqn[sup_fqn].add(sub_fqn)
+                direct_simple[sup].add(t["name"])
+        for nt in f.get("nested_types", ()):
+            sub_fqn = _make_fqn(pkg, f"{nt['owner']}.{nt['name']}") if nt["owner"] else _make_fqn(pkg, nt["name"])
+            for sup in nt.get("supertypes", ()):
+                sup_fqn = resolve_in_file(f, sup)
+                if sup_fqn:
+                    direct_fqn[sup_fqn].add(sub_fqn)
+                direct_simple[sup].add(nt["name"])
+
+    def compute_closure(direct: Dict[str, Set[str]]) -> Dict[str, Set[str]]:
+        closure: Dict[str, Set[str]] = {}
+        for sup in list(direct.keys()):
+            visited: Set[str] = set()
+            stack = list(direct[sup])
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                stack.extend(direct.get(cur, ()))
+            closure[sup] = visited
+        return closure
+
+    subtypes_fqn_map = compute_closure(direct_fqn)
+    subtypes_simple_map = compute_closure(direct_simple)
+
+    # Pass 2: Aggregate FQN-resolved calls, refs, and implementations across main & test
+    main_facts = [f for f in all_facts if f["scope"] == "M"]
+    test_facts = [f for f in all_facts if f["scope"] == "T"]
+
+    main_ctor_calls: Dict[str, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    test_ctor_calls: Dict[str, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    main_call_sites: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    test_call_sites: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    main_ctor_refs: Set[str] = set()
+    main_method_refs: Set[str] = set()
+    main_impl_counts: Dict[str, int] = defaultdict(int)
+    test_impl_counts: Dict[str, int] = defaultdict(int)
+    main_type_ref_files: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    method_owners: Dict[str, Set[str]] = defaultdict(set)
+
+    for mf in main_facts:
+        pkg = mf["pkg"]
+        for name, arities in mf["ctor_calls"].items():
+            fqn = resolve_in_file(mf, name) or name
+            for ar_s, cnt in arities.items():
+                main_ctor_calls[fqn][int(ar_s)] += cnt
+        for name, sites in mf.get("call_sites", {}).items():
+            for skey, cnt in sites.items():
+                parts = skey.split("|", 2)
+                if len(parts) != 3:
+                    continue
+                recv_raw, ar_s, args_csv = parts
+                recv_fqn = resolve_in_file(mf, recv_raw) if recv_raw else ""
+                main_call_sites[name][f"{recv_fqn}|{ar_s}|{args_csv}"] += cnt
+        for m in mf.get("methods", ()):
+            if not m["ctor"]:
+                method_owners[m["name"]].add(_make_fqn(pkg, m["owner"]))
+        for cr in mf["ctor_refs"]:
+            main_ctor_refs.add(resolve_in_file(mf, cr) or cr)
+        main_method_refs.update(mf["method_refs"])
+        for impl_name in mf.get("implemented_types", ()):
+            impl_fqn = resolve_in_file(mf, impl_name) or impl_name
+            main_impl_counts[impl_fqn] += 1
+        for tname in mf["type_refs"]:
+            tfqn = resolve_in_file(mf, tname)
+            if tfqn:
+                main_type_ref_files[tfqn].append((mf["path"], pkg))
+
+    for tf in test_facts:
+        for name, arities in tf["ctor_calls"].items():
+            fqn = resolve_in_file(tf, name) or name
+            for ar_s, cnt in arities.items():
+                test_ctor_calls[fqn][int(ar_s)] += cnt
+        for name, sites in tf.get("call_sites", {}).items():
+            for skey, cnt in sites.items():
+                parts = skey.split("|", 2)
+                if len(parts) != 3:
+                    continue
+                recv_raw, ar_s, args_csv = parts
+                recv_fqn = resolve_in_file(tf, recv_raw) if recv_raw else ""
+                test_call_sites[name][f"{recv_fqn}|{ar_s}|{args_csv}"] += cnt
+        for impl_name in tf.get("implemented_types", ()):
+            impl_fqn = resolve_in_file(tf, impl_name) or impl_name
+            test_impl_counts[impl_fqn] += 1
+
+    return {
+        "main_ctor_calls": main_ctor_calls,
+        "test_ctor_calls": test_ctor_calls,
+        "main_call_sites": main_call_sites,
+        "test_call_sites": test_call_sites,
+        "main_ctor_refs": main_ctor_refs,
+        "main_method_refs": main_method_refs,
+        "main_impl_counts": main_impl_counts,
+        "test_impl_counts": test_impl_counts,
+        "main_type_ref_files": main_type_ref_files,
+        "subtypes_fqn_map": subtypes_fqn_map,
+        "subtypes_simple_map": subtypes_simple_map,
+        "method_owners": method_owners,
+    }
 
 
 def _build_module_ir_from_facts(
@@ -464,7 +654,7 @@ def _build_module_ir_from_facts(
             if pkg and nt["owner"]:
                 ir.declared_fqns.add(f"{pkg}.{nt['owner']}.{nt['name']}")
 
-    # 2. Import edges (internal + external) & ALL inline FQN references (internal + external)
+    # 2. Import edges (internal + external) & inline FQN references (internal + external)
     file_fan_out: Dict[str, Set[str]] = defaultdict(set)
     for f in target_facts:
         path = f["path"]
@@ -506,7 +696,6 @@ def _build_module_ir_from_facts(
                 )
                 seen_external_targets.add(target)
 
-        # Inline fully-qualified references without import (both internal AND external like java.io.File!)
         for qname, ln in f["qualified_refs"].items():
             dst_sub = _resolve_subpackage(qname, base_pkg, ir.subpackages)
             if dst_sub is not None:
@@ -547,10 +736,11 @@ def _build_module_ir_from_facts(
     main_impl_counts = global_state["main_impl_counts"]
     test_impl_counts = global_state["test_impl_counts"]
     main_type_ref_files = global_state["main_type_ref_files"]
-    subtypes_map = global_state["subtypes_map"]
+    subtypes_fqn_map = global_state["subtypes_fqn_map"]
+    subtypes_simple_map = global_state["subtypes_simple_map"]
     method_owners = global_state["method_owners"]
 
-    # 3. Build symbols, fields, method signatures, nested types, top-level types, type edges, file metrics
+    # 3. Build symbols, fields, signatures, nested/top-level types, type edges, file metrics
     for f in target_facts:
         path = f["path"]
         pkg = f["pkg"]
@@ -560,23 +750,24 @@ def _build_module_ir_from_facts(
             if f["top_types"]
             else os.path.splitext(os.path.basename(path))[0]
         )
+        top_fqn = _make_fqn(pkg, top_name)
         is_model = "/model/" in path.replace("\\", "/")
+        mutated_fields = set(f.get("mutated_fields", ()))
 
         # Constructors
         ctors = [m for m in f["methods"] if m["ctor"] and m["owner"] == top_name]
         if len(ctors) > 1 or any(m["vis"] == "protected" for m in ctors):
-            if top_name not in main_ctor_refs:
+            if top_fqn not in main_ctor_refs:
                 this_arities: Dict[int, int] = defaultdict(int)
                 for ar_s, cnt in f["this_calls"].get(top_name, {}).items():
                     this_arities[int(ar_s)] += cnt
-                combined_main_ctors = defaultdict(int, main_ctor_calls.get(top_name, {}))
+                combined_main_ctors = defaultdict(int, main_ctor_calls.get(top_fqn, {}))
                 for ar, cnt in this_arities.items():
                     combined_main_ctors[ar] += cnt
                 ctor_arity_counts = defaultdict(int)
                 for m in ctors:
                     ctor_arity_counts[m["arity"]] += 1
                 for m in ctors:
-                    # Skip ambiguous same-arity constructor overloads to avoid false positives
                     if ctor_arity_counts[m["arity"]] > 1:
                         continue
                     ir.symbols.append(
@@ -592,7 +783,7 @@ def _build_module_ir_from_facts(
                             line=m["line"],
                             main_calls=_sum_matching_ctor_calls(combined_main_ctors, m["arity"], m["varargs"]),
                             test_calls=_sum_matching_ctor_calls(
-                                test_ctor_calls.get(top_name, {}), m["arity"], m["varargs"]
+                                test_ctor_calls.get(top_fqn, {}), m["arity"], m["varargs"]
                             ),
                             is_varargs=m["varargs"],
                             param_types=tuple(m.get("param_sig_types", ())),
@@ -623,31 +814,32 @@ def _build_module_ir_from_facts(
 
             for m in decls:
                 owner = m["owner"]
-                owner_subtypes = subtypes_map.get(owner, set())
+                owner_fqn = _make_fqn(pkg, owner)
+                owner_subtypes = subtypes_fqn_map.get(owner_fqn, set())
                 same_arity_ov = arity_freq[(owner, m["arity"])] > 1
                 param_sigs = m.get("param_sig_types", [])
                 main_c = _match_method_call_sites(
                     main_sites,
-                    owner,
+                    owner_fqn,
                     owner_subtypes,
                     m["arity"],
                     m["varargs"],
                     param_sigs,
                     same_arity_ov,
                     unique_owner,
-                    subtypes_map,
+                    subtypes_simple_map,
                     conservative=True,
                 )
                 test_c = _match_method_call_sites(
                     test_sites,
-                    owner,
+                    owner_fqn,
                     owner_subtypes,
                     m["arity"],
                     m["varargs"],
                     param_sigs,
                     same_arity_ov,
                     unique_owner,
-                    subtypes_map,
+                    subtypes_simple_map,
                     conservative=False,
                 )
                 kind = (
@@ -673,12 +865,13 @@ def _build_module_ir_from_facts(
                     )
                 )
 
-        # Nested types
+        # Nested types (FQN-keyed reference counts)
         for nt in f["nested_types"]:
+            nt_fqn = _make_fqn(pkg, f"{nt['owner']}.{nt['name']}") if nt["owner"] else _make_fqn(pkg, nt["name"])
             same_refs = 0
             cross_refs = 0
             if nt["vis"] in ("public", "protected") and nt["kind"] == "class":
-                for ref_path, ref_pkg in main_type_ref_files.get(nt["name"], ()):
+                for ref_path, ref_pkg in main_type_ref_files.get(nt_fqn, ()):
                     if ref_path == path:
                         continue
                     if ref_pkg == pkg:
@@ -699,7 +892,7 @@ def _build_module_ir_from_facts(
                 )
             )
 
-        # Top-level class fields
+        # Top-level class fields (including container mutation flag)
         for fl in f.get("fields", ()):
             ir.fields.append(
                 FieldDecl(
@@ -712,6 +905,7 @@ def _build_module_ir_from_facts(
                     is_final=fl["final"],
                     path=path,
                     line=fl["line"],
+                    is_mutated=f"{fl['owner']}.{fl['name']}" in mutated_fields,
                 )
             )
 
@@ -732,11 +926,12 @@ def _build_module_ir_from_facts(
                     )
                 )
 
-        # Top-level types
+        # Top-level types (FQN-keyed reference & impl counts)
         for tt in f["top_types"]:
+            tt_fqn = _make_fqn(pkg, tt["name"])
             same_refs = 0
             cross_refs = 0
-            for ref_path, ref_pkg in main_type_ref_files.get(tt["name"], ()):
+            for ref_path, ref_pkg in main_type_ref_files.get(tt_fqn, ()):
                 if ref_path == path:
                     continue
                 if ref_pkg == pkg:
@@ -760,8 +955,8 @@ def _build_module_ir_from_facts(
                     close_refs=tuple(tt.get("close_refs", ())),
                     close_has_calls=bool(tt.get("close_has_calls", False)),
                     is_functional_interface=bool(tt.get("functional", False)),
-                    main_impl_count=main_impl_counts.get(tt["name"], 0),
-                    test_impl_count=test_impl_counts.get(tt["name"], 0),
+                    main_impl_count=main_impl_counts.get(tt_fqn, 0),
+                    test_impl_count=test_impl_counts.get(tt_fqn, 0),
                 )
             )
 
@@ -797,68 +992,11 @@ def _build_module_ir_from_facts(
     return ir
 
 
-def _build_global_state(all_facts: List[dict]) -> dict:
-    main_facts = [f for f in all_facts if f["scope"] == "M"]
-    test_facts = [f for f in all_facts if f["scope"] == "T"]
-
-    main_ctor_calls: Dict[str, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
-    test_ctor_calls: Dict[str, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
-    main_call_sites: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    test_call_sites: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    main_ctor_refs: Set[str] = set()
-    main_method_refs: Set[str] = set()
-    main_impl_counts: Dict[str, int] = defaultdict(int)
-    test_impl_counts: Dict[str, int] = defaultdict(int)
-    main_type_ref_files: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
-    method_owners: Dict[str, Set[str]] = defaultdict(set)
-
-    for mf in main_facts:
-        for name, arities in mf["ctor_calls"].items():
-            for ar_s, cnt in arities.items():
-                main_ctor_calls[name][int(ar_s)] += cnt
-        for name, sites in mf.get("call_sites", {}).items():
-            for skey, cnt in sites.items():
-                main_call_sites[name][skey] += cnt
-        for m in mf.get("methods", ()):
-            if not m["ctor"]:
-                method_owners[m["name"]].add(m["owner"])
-        main_ctor_refs.update(mf["ctor_refs"])
-        main_method_refs.update(mf["method_refs"])
-        for impl_name in mf.get("implemented_types", ()):
-            main_impl_counts[impl_name] += 1
-        for tname in mf["type_refs"]:
-            main_type_ref_files[tname].append((mf["path"], mf["pkg"]))
-
-    for tf in test_facts:
-        for name, arities in tf["ctor_calls"].items():
-            for ar_s, cnt in arities.items():
-                test_ctor_calls[name][int(ar_s)] += cnt
-        for name, sites in tf.get("call_sites", {}).items():
-            for skey, cnt in sites.items():
-                test_call_sites[name][skey] += cnt
-        for impl_name in tf.get("implemented_types", ()):
-            test_impl_counts[impl_name] += 1
-
-    return {
-        "main_ctor_calls": main_ctor_calls,
-        "test_ctor_calls": test_ctor_calls,
-        "main_call_sites": main_call_sites,
-        "test_call_sites": test_call_sites,
-        "main_ctor_refs": main_ctor_refs,
-        "main_method_refs": main_method_refs,
-        "main_impl_counts": main_impl_counts,
-        "test_impl_counts": test_impl_counts,
-        "main_type_ref_files": main_type_ref_files,
-        "subtypes_map": _build_subtypes_closure(all_facts),
-        "method_owners": method_owners,
-    }
-
-
 def analyze_java_workspace_ast(
     module_specs: Sequence[Tuple[str, str, Optional[List[str]]]],
     use_cache: bool = True,
 ) -> List[ModuleIR]:
-    """Analyzes one or more Java modules in a single JVM pass with workspace-wide call/ref merging."""
+    """Analyzes one or more Java modules in a single JVM pass with FQN-resolved workspace merging."""
     scoped_paths: List[Tuple[str, str]] = []
     module_target_sets: List[Set[str]] = []
 

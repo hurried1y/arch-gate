@@ -87,6 +87,7 @@ class FieldDecl:
     is_final: bool
     path: str
     line: int
+    is_mutated: bool = False
 
 
 @dataclass(frozen=True)

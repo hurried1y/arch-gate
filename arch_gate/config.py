@@ -32,6 +32,7 @@ class GateConfig:
     ignore_paths: List[str] = field(default_factory=list)
     public_api_packages: List[str] = field(default_factory=lambda: ["(root)"])
     internal_packages: List[str] = field(default_factory=lambda: ["internal"])
+    ignore_workspace_packages: List[str] = field(default_factory=list)
     modules: List[str] = field(default_factory=list)
     layers: Dict[str, List[str]] = field(default_factory=dict)
     forbidden_imports: Dict[str, List[str]] = field(default_factory=dict)
@@ -188,6 +189,8 @@ def load_config(config_path: Optional[str]) -> GateConfig:
         cfg.public_api_packages = [str(p) for p in raw["public_api_packages"]]
     if isinstance(raw.get("internal_packages"), list):
         cfg.internal_packages = [str(p) for p in raw["internal_packages"]]
+    if isinstance(raw.get("ignore_workspace_packages"), list):
+        cfg.ignore_workspace_packages = [str(p) for p in raw["ignore_workspace_packages"]]
     if isinstance(raw.get("modules"), list):
         cfg.modules = [str(m) for m in raw["modules"]]
     cfg.layers = _parse_str_list_map(raw.get("layers"))

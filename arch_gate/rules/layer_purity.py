@@ -116,7 +116,7 @@ def check_layer_purity(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
                             fingerprint=f"layer-purity|immutable|{rel}|{fl.owner}.{fl.name}",
                         )
                     )
-            elif declared_type in MUTABLE_FIELD_TYPES or init_type in MUTABLE_FIELD_TYPES:
+            elif declared_type in MUTABLE_FIELD_TYPES or init_type in MUTABLE_FIELD_TYPES or declared_type.endswith("[]"):
                 key = ("immutable-mutable-type", fl.path, fl.owner, fl.name)
                 if key not in seen:
                     seen.add(key)
@@ -133,6 +133,24 @@ def check_layer_purity(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
                             ),
                             hint="Use an unmodifiable collection (`List.copyOf`/`Map.copyOf`) or immutable value type.",
                             fingerprint=f"layer-purity|immutable-mutable|{rel}|{fl.owner}.{fl.name}",
+                        )
+                    )
+            elif fl.is_mutated:
+                key = ("immutable-mutated-field", fl.path, fl.owner, fl.name)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        Finding(
+                            rule="layer-purity",
+                            severity="ERROR",
+                            path=fl.path,
+                            line=fl.line,
+                            message=(
+                                f"Layer `{fl.owner_pkg}` requires `immutable`, but final field "
+                                f"`{fl.owner}.{fl.name}` (`{declared_type}`) is mutated inside `{fl.owner}`"
+                            ),
+                            hint="Remove mutating methods and store an unmodifiable copy (e.g. `List.copyOf`).",
+                            fingerprint=f"layer-purity|immutable-mutated|{rel}|{fl.owner}.{fl.name}",
                         )
                     )
 

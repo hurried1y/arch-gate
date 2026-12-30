@@ -399,7 +399,7 @@ def _analyze_one_regex_with_index(
     file_pkg: Dict[str, Tuple[str, str]] = {}
     top_type_index: Dict[str, Tuple[str, str, str]] = {}
     top_pat_any = re.compile(
-        r"(?m)^(public|protected|private)?\s*(abstract\s+|final\s+|sealed\s+|non-sealed\s+)*"
+        r"(?m)(?:^|[;}]\s+)(public|protected|private)?\s*(abstract\s+|final\s+|sealed\s+|non-sealed\s+)*"
         r"(class|interface|enum|record)\s+(\w+)\b([^{;]*)"
     )
 
@@ -523,7 +523,7 @@ def _analyze_one_regex_with_index(
         r"([A-Za-z_][\w.<>\[\],? ]*?)\s+(\w+)\s*(?:=\s*([^;]+))?;\s*$"
     )
     method_pat = re.compile(
-        r"(?m)^(?:[ \t]{2,8})(?:@\w+(?:\([^)]*\))?\s+)*(public|protected)\s+(static\s+)?([\w<>\[\], ?]+?)\s+(\w+)\s*\(([^)]*)\)\s*(?:throws\s+([^{]+))?\{"
+        r"(?m)(?:^(?:[ \t]{2,8})|[;{]\s+)(?:@\w+(?:\([^)]*\))?\s+)*(public|protected)\s+(static\s+)?([\w<>\[\], ?]+?)\s+(\w+)\s*\(([^)]*)\)\s*(?:throws\s+([^{]+))?\{"
     )
 
     for path, (raw, clean) in target_files.items():
@@ -597,12 +597,18 @@ def _analyze_one_regex_with_index(
                                 f_vis = fm.group(1) or "package"
                                 f_static = bool(fm.group(2))
                                 f_final = bool(fm.group(3))
-                                base_type = re.sub(r"<[^>]*>", "", f_type_raw).replace("[]", "").strip().split(".")[-1]
+                                base_type = re.sub(r"<[^>]*>", "", f_type_raw).strip().split(".")[-1]
                                 init_expr = fm.group(6) or ""
                                 if f_final:
                                     nm = re.search(r"\bnew\s+([\w.]+)", init_expr)
                                     if nm:
                                         base_type = f"{base_type}={nm.group(1).split('.')[-1]}"
+                                is_mutated = bool(
+                                    re.search(
+                                        r"\b" + re.escape(f_name) + r"\s*\.\s*(?:add|addAll|clear|put|putAll|remove|removeIf|replace|set|sort|push|pop|offer|poll)\s*\(",
+                                        body_clean,
+                                    )
+                                )
                                 ir.fields.append(
                                     FieldDecl(
                                         owner=top_name,
@@ -614,6 +620,7 @@ def _analyze_one_regex_with_index(
                                         is_final=f_final,
                                         path=path,
                                         line=f_ln,
+                                        is_mutated=is_mutated,
                                     )
                                 )
                 brace_depth += cline.count("{") - cline.count("}")

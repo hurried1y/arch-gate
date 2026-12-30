@@ -102,6 +102,7 @@ layer_purity:
 #   - order-model/src/main/java
 #   - order-api/src/main/java
 #   - order-core/src/main/java
+# ignore_workspace_packages: [io.shaded.vendor]
 # module_layers:
 #   order-model: []
 #   order-api: [order-model]
@@ -185,6 +186,7 @@ Any rule's severity can be set to `ERROR`, `WARN`, or `OFF` via `rule_severities
   uses: hurried1y/arch-gate@main
   with:
     target: path/to/src/main/java/com/example/mymodule
+    analyzer: ast
     baseline: .arch-gate-baseline.json
     diff-base: origin/main
     sarif-file: arch-gate.sarif

@@ -379,8 +379,22 @@ public class ArchGateAstExtractor {
         private final Deque<String> extendsStack = new ArrayDeque<>();
         private final Deque<Map<String, String>> varScopes = new ArrayDeque<>();
         private final Map<String, TypeDeclFact> topTypeMap = new HashMap<>();
+        private final Map<String, Set<String>> classFieldNames = new HashMap<>();
+        private final Map<String, Map<String, Set<String>>> methodBodyRefs = new HashMap<>();
+        private String activeMethodOwner = "";
+        private String activeMethodName = "";
         private TypeDeclFact activeCloseOwner = null;
         private int methodDepth = 0;
+
+        private static final Set<String> MUTATOR_METHODS = Set.of(
+            "add", "addAll", "addFirst", "addLast", "clear", "compute", "computeIfAbsent",
+            "computeIfPresent", "merge", "offer", "offerFirst", "offerLast", "poll", "pollFirst",
+            "pollLast", "pop", "push", "put", "putAll", "putIfAbsent", "remove", "removeAll",
+            "removeFirst", "removeIf", "removeLast", "replace", "replaceAll", "retainAll",
+            "set", "sort", "append", "delete", "insert", "reverse", "incrementAndGet",
+            "decrementAndGet", "getAndIncrement", "getAndDecrement", "getAndSet", "compareAndSet",
+            "setTime"
+        );
 
         UnitScanner(
             CompilationUnitTree unit,
@@ -522,6 +536,9 @@ public class ArchGateAstExtractor {
             varScopes.push(classVarScope);
 
             if (!isAnonymous) {
+                if (classStack.isEmpty()) {
+                    classFieldNames.put(simpleName, new HashSet<>(classVarScope.keySet()));
+                }
                 int ln = getLine(positions, unit, lineMap, node);
                 String kind = mapTypeKind(node.getKind());
                 String vis = extractVisibility(node.getModifiers());
@@ -567,6 +584,20 @@ public class ArchGateAstExtractor {
                 return super.visitClass(node, p);
             } finally {
                 if (!isAnonymous) {
+                    if (classStack.size() == 1) {
+                        TypeDeclFact decl = topTypeMap.get(simpleName);
+                        if (decl != null && decl.hasCloseMethod && !decl.closeHelperCalls.isEmpty()) {
+                            Map<String, Set<String>> refsByMethod = methodBodyRefs.get(simpleName);
+                            if (refsByMethod != null) {
+                                for (String helper : decl.closeHelperCalls) {
+                                    Set<String> hRefs = refsByMethod.get(helper);
+                                    if (hRefs != null) {
+                                        decl.closeRefs.addAll(hRefs);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     classStack.pop();
                     kindStack.pop();
                     extendsStack.pop();
@@ -605,7 +636,7 @@ public class ArchGateAstExtractor {
                     String vis = extractVisibility(node.getModifiers());
                     boolean isStatic = flags.contains(Modifier.STATIC) || "interface".equals(ownerKind);
                     boolean isFinal = flags.contains(Modifier.FINAL) || "interface".equals(ownerKind);
-                    String typeName = extractSimpleTypeNameFromTree(node.getType());
+                    String typeName = extractTypeWithArray(node.getType());
                     if (isFinal && node.getInitializer() instanceof NewClassTree) {
                         String initType = extractSimpleTypeName(((NewClassTree) node.getInitializer()).getIdentifier());
                         if (!initType.isEmpty()) {
@@ -632,6 +663,8 @@ public class ArchGateAstExtractor {
         @Override
         public Void visitMethod(MethodTree node, Void p) {
             TypeDeclFact prevCloseOwner = activeCloseOwner;
+            String prevMethodOwner = activeMethodOwner;
+            String prevMethodName = activeMethodName;
             Map<String, String> methodScope = new HashMap<>();
             List<? extends VariableTree> params = node.getParameters();
             List<String> paramSigTypes = new ArrayList<>();
@@ -644,10 +677,14 @@ public class ArchGateAstExtractor {
             }
             varScopes.push(methodScope);
 
+            boolean isCloseMethod = false;
+            TypeDeclFact closeOwnerCandidate = null;
             if (classStack.size() == 1) {
                 String owner = classStack.peek();
                 String ownerKind = kindStack.peek();
                 String name = node.getName().toString();
+                activeMethodOwner = owner;
+                activeMethodName = name;
                 boolean isCtor = name.equals("<init>");
                 String vis = extractVisibility(node.getModifiers());
                 Set<Modifier> flags = node.getModifiers().getFlags();
@@ -675,7 +712,8 @@ public class ArchGateAstExtractor {
                         TypeDeclFact ownerDecl = topTypeMap.get(owner);
                         if (ownerDecl != null) {
                             ownerDecl.hasCloseMethod = true;
-                            activeCloseOwner = ownerDecl;
+                            isCloseMethod = true;
+                            closeOwnerCandidate = ownerDecl;
                         }
                     }
 
@@ -714,10 +752,22 @@ public class ArchGateAstExtractor {
             }
             methodDepth++;
             try {
+                if (isCloseMethod && node.getBody() != null) {
+                    scan(node.getModifiers(), p);
+                    scan(node.getReturnType(), p);
+                    scan(node.getTypeParameters(), p);
+                    scan(node.getParameters(), p);
+                    scan(node.getThrows(), p);
+                    activeCloseOwner = closeOwnerCandidate;
+                    scan(node.getBody(), p);
+                    return null;
+                }
                 return super.visitMethod(node, p);
             } finally {
                 methodDepth--;
                 activeCloseOwner = prevCloseOwner;
+                activeMethodOwner = prevMethodOwner;
+                activeMethodName = prevMethodName;
                 varScopes.pop();
             }
         }
@@ -751,6 +801,9 @@ public class ArchGateAstExtractor {
 
             if (select instanceof IdentifierTree) {
                 String name = ((IdentifierTree) select).getName().toString();
+                if (activeCloseOwner != null && !name.equals("this") && !name.equals("super")) {
+                    activeCloseOwner.closeHelperCalls.add(name);
+                }
                 if (name.equals("this")) {
                     if (!classStack.isEmpty()) {
                         fact.recordThisCall(classStack.peek(), arity);
@@ -769,7 +822,31 @@ public class ArchGateAstExtractor {
             } else if (select instanceof MemberSelectTree) {
                 MemberSelectTree ms = (MemberSelectTree) select;
                 String name = ms.getIdentifier().toString();
-                String receiver = inferExprType(ms.getExpression());
+                ExpressionTree recvExpr = ms.getExpression();
+                if (activeCloseOwner != null && recvExpr instanceof IdentifierTree
+                    && ((IdentifierTree) recvExpr).getName().toString().equals("this")) {
+                    activeCloseOwner.closeHelperCalls.add(name);
+                }
+                // Detect container mutation on a field (e.g. items.add(x) or this.items.put(k, v))
+                if (MUTATOR_METHODS.contains(name) && !classStack.isEmpty()) {
+                    String fieldTarget = "";
+                    if (recvExpr instanceof IdentifierTree) {
+                        fieldTarget = ((IdentifierTree) recvExpr).getName().toString();
+                    } else if (recvExpr instanceof MemberSelectTree) {
+                        MemberSelectTree rms = (MemberSelectTree) recvExpr;
+                        if (rms.getExpression() instanceof IdentifierTree
+                            && ((IdentifierTree) rms.getExpression()).getName().toString().equals("this")) {
+                            fieldTarget = rms.getIdentifier().toString();
+                        }
+                    }
+                    String ownerCls = classStack.peek();
+                    Set<String> ownFields = classFieldNames.get(ownerCls);
+                    if (!fieldTarget.isEmpty() && ownFields != null && ownFields.contains(fieldTarget)
+                        && !activeMethodName.equals("<init>")) {
+                        fact.mutatedFields.add(ownerCls + "." + fieldTarget);
+                    }
+                }
+                String receiver = inferExprType(recvExpr);
                 fact.recordCallSite(name, receiver, arity, argSig.toString());
             }
             return super.visitMethodInvocation(node, p);
@@ -794,6 +871,12 @@ public class ArchGateAstExtractor {
             if (activeCloseOwner != null && !name.isEmpty()) {
                 activeCloseOwner.closeRefs.add(name);
             }
+            if (methodDepth > 0 && !activeMethodOwner.isEmpty() && !activeMethodName.isEmpty() && !name.isEmpty()) {
+                methodBodyRefs
+                    .computeIfAbsent(activeMethodOwner, k -> new HashMap<>())
+                    .computeIfAbsent(activeMethodName, k -> new HashSet<>())
+                    .add(name);
+            }
             if (!name.isEmpty() && Character.isUpperCase(name.charAt(0))) {
                 int ln = getLine(positions, unit, lineMap, node);
                 fact.typeRefs.putIfAbsent(name, ln);
@@ -806,6 +889,12 @@ public class ArchGateAstExtractor {
             String id = node.getIdentifier().toString();
             if (activeCloseOwner != null && !id.isEmpty()) {
                 activeCloseOwner.closeRefs.add(id);
+            }
+            if (methodDepth > 0 && !activeMethodOwner.isEmpty() && !activeMethodName.isEmpty() && !id.isEmpty()) {
+                methodBodyRefs
+                    .computeIfAbsent(activeMethodOwner, k -> new HashMap<>())
+                    .computeIfAbsent(activeMethodName, k -> new HashSet<>())
+                    .add(id);
             }
             if (!id.isEmpty() && Character.isUpperCase(id.charAt(0))) {
                 int ln = getLine(positions, unit, lineMap, node);
@@ -867,6 +956,7 @@ public class ArchGateAstExtractor {
         boolean hasCloseMethod = false;
         boolean closeHasCalls = false;
         final Set<String> closeRefs = new LinkedHashSet<>();
+        final Set<String> closeHelperCalls = new LinkedHashSet<>();
 
         TypeDeclFact(
             String owner,
@@ -982,6 +1072,7 @@ public class ArchGateAstExtractor {
         final Set<String> ctorRefs = new HashSet<>();
         final Set<String> methodRefs = new HashSet<>();
         final Set<String> implementedTypes = new HashSet<>();
+        final Set<String> mutatedFields = new HashSet<>();
         final Map<String, Integer> typeRefs = new LinkedHashMap<>();
         final Map<String, Integer> qualifiedRefs = new LinkedHashMap<>();
 
@@ -1094,6 +1185,8 @@ public class ArchGateAstExtractor {
             appendStringSet(sb, methodRefs);
             sb.append(",\"implemented_types\":");
             appendStringSet(sb, implementedTypes);
+            sb.append(",\"mutated_fields\":");
+            appendStringSet(sb, mutatedFields);
 
             sb.append(",\"type_refs\":");
             appendStringIntMap(sb, typeRefs);
