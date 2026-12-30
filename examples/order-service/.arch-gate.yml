@@ -1,0 +1,22 @@
+# Example arch-gate contract for a layered Java module
+base_package: com.example.order
+analyzer: auto
+max_lines: 500
+max_fan_out: 8
+max_nested_types: 5
+public_api_packages: [(root)]
+
+rule_severities:
+  type-cycle: ERROR
+  top-level-visibility: WARN
+  module-bloat: WARN
+
+layers:
+  (root): [pipeline, codec, model]
+  pipeline: [codec, model]
+  codec: [model]
+  model: []
+
+forbidden_imports:
+  model: [java.sql, javax.sql, org.springframework]
+  "*": [java.util.Date]

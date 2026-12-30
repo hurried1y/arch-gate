@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-with-jdk:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run unit tests (JDK javac AST + regex)
+        run: python3 -m unittest discover -s tests -v
+      - name: Verify package install & example module
+        run: |
+          python3 -m pip install -e .
+          arch-gate --version
+          arch-gate examples/order-service --analyzer ast --show-dag --strict
+          arch-gate examples/order-service --analyzer regex --format agent --strict
+          arch-gate examples/order-service --format mermaid
+
+  test-regex-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests without javac on PATH (fallback verification)
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m arch_gate examples/order-service --analyzer regex --strict

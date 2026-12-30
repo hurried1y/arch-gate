@@ -1,0 +1,50 @@
+"""Built-in cross-file architecture rules."""
+
+from dataclasses import replace
+from typing import Callable, List, Tuple
+
+from arch_gate.config import GateConfig
+from arch_gate.ir import Finding, ModuleIR
+from arch_gate.rules.bloat import check_bloat
+from arch_gate.rules.cycles import check_cycles
+from arch_gate.rules.forbidden_imports import check_forbidden_imports
+from arch_gate.rules.layers import check_layers
+from arch_gate.rules.test_only import check_test_only
+from arch_gate.rules.top_level_visibility import check_top_level_visibility
+from arch_gate.rules.type_cycles import check_type_cycles
+from arch_gate.rules.visibility import check_visibility
+
+ALL_RULES = (
+    "package-cycle",
+    "layer-boundary",
+    "forbidden-import",
+    "type-cycle",
+    "test-only-api",
+    "over-exposed-type",
+    "top-level-visibility",
+    "module-bloat",
+)
+
+
+def evaluate_all_rules(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
+    evaluators: List[Tuple[str, Callable[[], List[Finding]]]] = [
+        ("package-cycle", lambda: check_cycles(ir)),
+        ("layer-boundary", lambda: check_layers(ir, cfg)),
+        ("forbidden-import", lambda: check_forbidden_imports(ir, cfg)),
+        ("type-cycle", lambda: check_type_cycles(ir)),
+        ("test-only-api", lambda: check_test_only(ir)),
+        ("over-exposed-type", lambda: check_visibility(ir)),
+        ("top-level-visibility", lambda: check_top_level_visibility(ir, cfg)),
+        ("module-bloat", lambda: check_bloat(ir, cfg)),
+    ]
+
+    findings: List[Finding] = []
+    for rule_id, fn in evaluators:
+        override = cfg.rule_severities.get(rule_id)
+        if rule_id in cfg.ignore_rules or override == "OFF":
+            continue
+        rule_findings = fn()
+        if override in ("ERROR", "WARN"):
+            rule_findings = [replace(f, severity=override) for f in rule_findings]
+        findings.extend(rule_findings)
+    return findings

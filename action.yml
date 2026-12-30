@@ -1,0 +1,84 @@
+name: "arch-gate"
+description: "Zero-build-dependency cross-file architecture gate for Java modules and AI agents."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Target Java package directory or multi-module root"
+    required: true
+  config:
+    description: "Optional path to .arch-gate.yml or .json"
+    required: false
+    default: ""
+  analyzer:
+    description: "Analyzer backend: auto | ast | regex"
+    required: false
+    default: "auto"
+  baseline:
+    description: "Optional baseline JSON path to suppress pre-existing findings"
+    required: false
+    default: ""
+  diff-base:
+    description: "Optional git ref for incremental PR gating (e.g. origin/main)"
+    required: false
+    default: ""
+  format:
+    description: "Output format: human | agent | json | sarif | mermaid"
+    required: false
+    default: "human"
+  sarif-file:
+    description: "If set, also write SARIF 2.1.0 report to this file path"
+    required: false
+    default: ""
+  strict:
+    description: "Fail the step when any unsuppressed ERROR exists"
+    required: false
+    default: "true"
+  fail-on-warn:
+    description: "Fail the step when any unsuppressed ERROR or WARN exists"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run arch-gate
+      shell: bash
+      run: |
+        set -euo pipefail
+        ARGS=(
+          "${{ inputs.target }}"
+          "--analyzer" "${{ inputs.analyzer }}"
+          "--format" "${{ inputs.format }}"
+        )
+        if [[ -n "${{ inputs.config }}" ]]; then
+          ARGS+=("--config" "${{ inputs.config }}")
+        fi
+        if [[ -n "${{ inputs.baseline }}" ]]; then
+          ARGS+=("--baseline" "${{ inputs.baseline }}")
+        fi
+        if [[ -n "${{ inputs.diff-base }}" ]]; then
+          ARGS+=("--diff-base" "${{ inputs.diff-base }}")
+        fi
+        if [[ "${{ inputs.strict }}" == "true" ]]; then
+          ARGS+=("--strict")
+        fi
+        if [[ "${{ inputs.fail-on-warn }}" == "true" ]]; then
+          ARGS+=("--fail-on-warn")
+        fi
+
+        if [[ -n "${{ inputs.sarif-file }}" ]]; then
+          SARIF_ARGS=(
+            "${{ inputs.target }}"
+            "--analyzer" "${{ inputs.analyzer }}"
+            "--format" "sarif"
+          )
+          [[ -n "${{ inputs.config }}" ]] && SARIF_ARGS+=("--config" "${{ inputs.config }}")
+          [[ -n "${{ inputs.baseline }}" ]] && SARIF_ARGS+=("--baseline" "${{ inputs.baseline }}")
+          [[ -n "${{ inputs.diff-base }}" ]] && SARIF_ARGS+=("--diff-base" "${{ inputs.diff-base }}")
+          PYTHONPATH="${{ github.action_path }}" python3 -m arch_gate "${SARIF_ARGS[@]}" > "${{ inputs.sarif-file }}" || true
+        fi
+
+        PYTHONPATH="${{ github.action_path }}" python3 -m arch_gate "${ARGS[@]}"
