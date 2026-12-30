@@ -356,8 +356,8 @@ public class EmptyCloser implements AutoCloseable {
                 )
 
 
-    def test_split_patched_upstream_package_does_not_create_false_module_cycle(self):
-        """Two connectors overriding different classes in the same upstream package must not form a module cycle."""
+    def test_split_package_exact_fqn_priority_and_explicit_ignore_workspace_packages(self):
+        """Exact unique FQN matches take priority even in split packages; vendor patches use ignore_workspace_packages."""
         with tempfile.TemporaryDirectory() as tmp:
             mod_a = os.path.join(tmp, "conn-mysql", "src", "main", "java")
             mod_b = os.path.join(tmp, "conn-ob", "src", "main", "java")
@@ -385,10 +385,16 @@ public class ObTask { MySqlTask task; }
                 "package io.upstream.mysql;\npublic class UpstreamSource {}\n",
             )
 
-            res = run_cli(tmp, "--format", "json", "--strict")
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            ws_rules = [f["rule"] for f in json.loads(res.stdout)["workspace"]["findings"]]
-            self.assertNotIn("module-cycle", ws_rules)
+            # Without ignore_workspace_packages, exact unique FQN io.upstream.mysql.UpstreamSource -> conn-ob is detected
+            res_raw = run_cli(tmp, "--format", "json", "--strict")
+            self.assertEqual(res_raw.returncode, 1, res_raw.stdout + res_raw.stderr)
+            self.assertIn("module-cycle", [f["rule"] for f in json.loads(res_raw.stdout)["workspace"]["findings"]])
+
+            # With explicit ignore_workspace_packages, patched upstream package is cleanly excluded
+            write_text(os.path.join(tmp, ".arch-gate.yml"), "ignore_workspace_packages: [io.upstream.mysql]\n")
+            res_cfg = run_cli(tmp, "--format", "json", "--strict")
+            self.assertEqual(res_cfg.returncode, 0, res_cfg.stdout + res_cfg.stderr)
+            self.assertNotIn("module-cycle", [f["rule"] for f in json.loads(res_cfg.stdout)["workspace"]["findings"]])
 
 
     @unittest.skipUnless(is_jdk_ast_available(), "JDK 17+ required for FQN receiver disambiguation")
@@ -516,6 +522,125 @@ public final class MutableInjectedUser {
 
                 leak_msgs = [f["message"] for f in findings if f["rule"] == "api-type-leak"]
                 self.assertTrue(any("OneLineApi" in m and "Hidden" in m for m in leak_msgs), f"mode={mode}: {leak_msgs}")
+
+    @unittest.skipUnless(is_jdk_ast_available(), "JDK 17+ required for round-3 AST semantic regressions")
+    def test_round3_baseline_type_cycle_builder_method_ref_jdk_shadow_alias_and_close(self):
+        """Covers all 10 findings from round-3 adversarial suite."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Baseline FQN fingerprint separation across demo.left.Helper vs demo.right.Helper
+            bl_dir = os.path.join(tmp, "bl")
+            for pkg in ("left", "right"):
+                write_text(
+                    os.path.join(bl_dir, "src", "main", "java", "demo", pkg, "Helper.java"),
+                    f"package demo.{pkg};\npublic class Helper {{ public static void checkOrder(int x) {{}} }}\n",
+                )
+            write_text(
+                os.path.join(bl_dir, "src", "test", "java", "demo", "left", "T.java"),
+                "package demo.left;\nclass T { void run() { Helper.checkOrder(1); } }\n",
+            )
+            bl_file = os.path.join(tmp, "bl.json")
+            self.assertEqual(run_cli(bl_dir, "--analyzer", "ast", "--write-baseline", bl_file).returncode, 0)
+            write_text(
+                os.path.join(bl_dir, "src", "test", "java", "demo", "right", "T.java"),
+                "package demo.right;\nclass T { void run() { Helper.checkOrder(1); } }\n",
+            )
+            res_bl = run_cli(bl_dir, "--analyzer", "ast", "--baseline", bl_file, "--format", "json", "--strict")
+            self.assertEqual(res_bl.returncode, 1, res_bl.stdout)
+            bl_hits = [f for f in json.loads(res_bl.stdout)["findings"] if f["rule"] == "test-only-api"]
+            self.assertEqual(len(bl_hits), 1, bl_hits)
+            self.assertTrue(bl_hits[0]["path"].endswith("demo/right/Helper.java"))
+
+            # 2. --changed-only catches newly introduced type-cycle when editing B
+            tc_dir = os.path.join(tmp, "tc")
+            write_text(os.path.join(tc_dir, ".arch-gate.yml"), "rule_severities:\n  type-cycle: ERROR\n")
+            write_text(os.path.join(tc_dir, "src", "main", "java", "demo", "A.java"), "package demo;\npublic class A { B b; }\n")
+            write_text(os.path.join(tc_dir, "src", "main", "java", "demo", "B.java"), "package demo;\npublic class B {}\n")
+            run_git(tc_dir, "init", "-b", "main")
+            run_git(tc_dir, "config", "user.email", "test@example.com")
+            run_git(tc_dir, "config", "user.name", "Test")
+            run_git(tc_dir, "add", ".")
+            run_git(tc_dir, "commit", "-m", "init")
+            write_text(os.path.join(tc_dir, "src", "main", "java", "demo", "B.java"), "package demo;\npublic class B { A a; }\n")
+            res_tc = run_cli(tc_dir, "--analyzer", "ast", "--changed-only", "--format", "json", "--strict")
+            self.assertEqual(res_tc.returncode, 1, res_tc.stdout)
+            self.assertIn("type-cycle", [f["rule"] for f in json.loads(res_tc.stdout)["findings"]])
+
+            # 3. Fluent Builder chain A.builder().build() must NOT be flagged as over-exposed-type
+            b_dir = os.path.join(tmp, "builder")
+            write_text(
+                os.path.join(b_dir, "src", "main", "java", "demo", "api", "A.java"),
+                "package demo.api;\npublic class A { public static Builder builder() { return new Builder(); } public static class Builder { public void build() {} } }\n",
+            )
+            write_text(
+                os.path.join(b_dir, "src", "main", "java", "demo", "client", "C.java"),
+                "package demo.client;\nimport demo.api.A;\nclass C { void use() { A.builder().build(); } }\n",
+            )
+            res_b = run_cli(b_dir, "--analyzer", "ast", "--format", "json", "--strict")
+            self.assertEqual(res_b.returncode, 0, res_b.stdout)
+            self.assertEqual(
+                [f for f in json.loads(res_b.stdout)["findings"] if f["rule"] == "over-exposed-type"], []
+            )
+
+            # 4. FQN method reference demo.right.Helper::checkOrder must NOT suppress demo.left.Helper
+            mr_dir = os.path.join(tmp, "mref")
+            for pkg in ("left", "right"):
+                write_text(
+                    os.path.join(mr_dir, "src", "main", "java", "demo", pkg, "Helper.java"),
+                    f"package demo.{pkg};\npublic class Helper {{ public static void checkOrder(int x) {{}} }}\n",
+                )
+            write_text(
+                os.path.join(mr_dir, "src", "test", "java", "demo", "left", "T.java"),
+                "package demo.left;\nclass T { void run() { Helper.checkOrder(1); } }\n",
+            )
+            write_text(
+                os.path.join(mr_dir, "src", "main", "java", "demo", "right", "Caller.java"),
+                "package demo.right;\nclass Caller { java.util.function.IntConsumer fn = Helper::checkOrder; }\n",
+            )
+            res_mr = run_cli(mr_dir, "--analyzer", "ast", "--format", "json", "--strict")
+            self.assertEqual(res_mr.returncode, 1, res_mr.stdout)
+            mr_hits = [f for f in json.loads(res_mr.stdout)["findings"] if f["rule"] == "test-only-api"]
+            self.assertEqual(len(mr_hits), 1, mr_hits)
+
+            # 5. JDK java.util.Date not confused with demo.internal.Date; param shadowing vs alias mutation; close() print/shadow
+            misc_dir = os.path.join(tmp, "misc")
+            write_text(
+                os.path.join(misc_dir, ".arch-gate.yml"),
+                "base_package: demo\nlayer_purity:\n  model: [immutable]\n",
+            )
+            write_text(
+                os.path.join(misc_dir, "src", "main", "java", "demo", "internal", "Date.java"),
+                "package demo.internal;\npublic class Date {}\n",
+            )
+            write_text(
+                os.path.join(misc_dir, "src", "main", "java", "demo", "api", "Api.java"),
+                "package demo.api;\npublic class Api { public java.util.Date read() { return null; } }\n",
+            )
+            write_text(
+                os.path.join(misc_dir, "src", "main", "java", "demo", "model", "SafeParam.java"),
+                "package demo.model;\nimport java.util.*;\npublic final class SafeParam { private final List<String> items; public SafeParam(List<String> x) { items = List.copyOf(x); } void change(List<String> items) { items.clear(); } }\n",
+            )
+            write_text(
+                os.path.join(misc_dir, "src", "main", "java", "demo", "model", "AliasedMut.java"),
+                "package demo.model;\nimport java.util.*;\npublic final class AliasedMut { private final List<String> items; public AliasedMut(List<String> x) { items = x; } void change() { List<String> copy = items; copy.clear(); } }\n",
+            )
+            write_text(
+                os.path.join(misc_dir, "src", "main", "java", "demo", "io", "PrintClose.java"),
+                "package demo.io;\nimport java.io.*;\npublic class PrintClose { private final InputStream input = null; public void close() { System.out.println(input); } }\n",
+            )
+            write_text(
+                os.path.join(misc_dir, "src", "main", "java", "demo", "io", "ShadowClose.java"),
+                "package demo.io;\nimport java.io.*;\npublic class ShadowClose { private final InputStream input = null; public void close() throws IOException { InputStream input = InputStream.nullInputStream(); input.close(); } }\n",
+            )
+            res_misc = run_cli(misc_dir, "--analyzer", "ast", "--format", "json")
+            findings = json.loads(res_misc.stdout)["findings"]
+            self.assertEqual([f for f in findings if f["rule"] == "api-type-leak"], [])
+            purity = [f["message"] for f in findings if f["rule"] == "layer-purity"]
+            self.assertEqual(len(purity), 1, purity)
+            self.assertIn("AliasedMut.items", purity[0])
+            res_close = [f["message"] for f in findings if f["rule"] == "unclosed-resource-owner"]
+            self.assertEqual(len(res_close), 2, res_close)
+            self.assertTrue(any("PrintClose" in m for m in res_close))
+            self.assertTrue(any("ShadowClose" in m for m in res_close))
 
 
 if __name__ == "__main__":

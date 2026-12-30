@@ -62,19 +62,13 @@ def filter_findings_by_changed_files(
     findings: List[Finding],
     changed_files: Set[str],
 ) -> List[Finding]:
-    """Keeps findings whose location or affected cycle subpackages touch changed_files."""
+    """Keeps findings whose path or affected_files set intersects changed_files."""
     if not changed_files:
         return []
     norm_changed = {os.path.realpath(p) for p in changed_files}
-    changed_pkgs = {fm.pkg for fm in ir.files if os.path.realpath(fm.path) in norm_changed}
-
     filtered: List[Finding] = []
     for f in findings:
-        if os.path.realpath(f.path) in norm_changed:
+        candidates = f.affected_files if f.affected_files else (f.path,)
+        if any(os.path.realpath(p) in norm_changed for p in candidates):
             filtered.append(f)
-            continue
-        if f.rule in ("package-cycle", "module-cycle") and "|" in f.fingerprint:
-            cycle_pkgs = set(f.fingerprint.split("|")[1:])
-            if cycle_pkgs & changed_pkgs:
-                filtered.append(f)
     return filtered

@@ -42,14 +42,9 @@ def _match_module_exact(
                 return next(iter(others))
         return None
 
-    # 2. Exact FQN match (`pkg.Type` or `pkg.Outer.Inner`)
+    # 2. Exact FQN match (`pkg.Type` or `pkg.Outer.Inner`): exact unique FQN always takes priority
     mods = fqn_to_mods.get(target)
     if mods:
-        pkg = target.rsplit(".", 1)[0] if "." in target else ""
-        # Split/patched upstream package: if src_mod also declares files in this exact package,
-        # treat sibling patched classes in another module as upstream overrides rather than a dependency.
-        if pkg and pkg in src_declared_pkgs:
-            return None
         others = mods - {src_mod}
         if len(others) == 1:
             return next(iter(others))
@@ -61,9 +56,6 @@ def _match_module_exact(
         prefix = ".".join(parts[:k])
         p_mods = fqn_to_mods.get(prefix)
         if p_mods:
-            pkg = ".".join(parts[: k - 1])
-            if pkg and pkg in src_declared_pkgs:
-                return None
             others = p_mods - {src_mod}
             if len(others) == 1:
                 return next(iter(others))
@@ -177,6 +169,10 @@ def evaluate_workspace_rules(
             if node not in indices:
                 strongconnect(node)
 
+        files_by_mod: Dict[str, List[str]] = defaultdict(list)
+        for fm in ws_ir.files:
+            files_by_mod[fm.pkg].append(fm.path)
+
         sev = cfg.rule_severities.get("module-cycle", "ERROR")
         for comp in sccs:
             comp_set = set(comp)
@@ -190,6 +186,7 @@ def evaluate_workspace_rules(
             cheapest = internal_edges[:3]
             cut_summary = ", ".join(f"{u}->{v} ({cnt} import(s))" for cnt, u, v, _ in cheapest)
             anchor = cheapest[0][3]
+            affected = tuple(sorted({p for m in comp for p in files_by_mod.get(m, ())} | {anchor.path}))
             findings.append(
                 Finding(
                     rule="module-cycle",
@@ -199,6 +196,7 @@ def evaluate_workspace_rules(
                     message=f"Circular dependency across {len(comp)} modules: {' <-> '.join(comp)}",
                     hint=f"Cheapest cross-module edges to break: {cut_summary}",
                     fingerprint=f"module-cycle|{'|'.join(comp)}",
+                    affected_files=affected,
                 )
             )
 

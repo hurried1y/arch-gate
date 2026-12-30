@@ -555,11 +555,29 @@ def _build_global_state(all_facts: List[dict]) -> dict:
     main_call_sites: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     test_call_sites: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     main_ctor_refs: Set[str] = set()
-    main_method_refs: Set[str] = set()
+    main_method_refs: Set[Tuple[str, str]] = set()
     main_impl_counts: Dict[str, int] = defaultdict(int)
     test_impl_counts: Dict[str, int] = defaultdict(int)
     main_type_ref_files: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
     method_owners: Dict[str, Set[str]] = defaultdict(set)
+    method_return_fqns: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+
+    # Index method return types (including nested types like A.builder() -> A.Builder) for fluent chain refs
+    for mf in main_facts:
+        pkg = mf["pkg"]
+        for m in mf.get("methods", ()):
+            if m["ctor"]:
+                continue
+            owner_fqn = _make_fqn(pkg, m["owner"])
+            ret_raw = m.get("ret_type", "")
+            if ret_raw:
+                nested_cand = f"{owner_fqn}.{ret_raw}"
+                if nested_cand in declared_fqns:
+                    method_return_fqns[(owner_fqn, m["name"])].add(nested_cand)
+                else:
+                    ret_fqn = resolve_in_file(mf, ret_raw)
+                    if ret_fqn and ret_fqn in declared_fqns:
+                        method_return_fqns[(owner_fqn, m["name"])].add(ret_fqn)
 
     for mf in main_facts:
         pkg = mf["pkg"]
@@ -575,12 +593,22 @@ def _build_global_state(all_facts: List[dict]) -> dict:
                 recv_raw, ar_s, args_csv = parts
                 recv_fqn = resolve_in_file(mf, recv_raw) if recv_raw else ""
                 main_call_sites[name][f"{recv_fqn}|{ar_s}|{args_csv}"] += cnt
+                # Propagate fluent/factory call return type as a real production type reference!
+                if recv_fqn:
+                    for ret_fqn in method_return_fqns.get((recv_fqn, name), ()):
+                        main_type_ref_files[ret_fqn].append((mf["path"], pkg))
         for m in mf.get("methods", ()):
             if not m["ctor"]:
                 method_owners[m["name"]].add(_make_fqn(pkg, m["owner"]))
         for cr in mf["ctor_refs"]:
             main_ctor_refs.add(resolve_in_file(mf, cr) or cr)
-        main_method_refs.update(mf["method_refs"])
+        for mr in mf["method_refs"]:
+            if "::" in mr:
+                q_raw, m_name = mr.split("::", 1)
+                q_fqn = resolve_in_file(mf, q_raw) if q_raw else ""
+                main_method_refs.add((q_fqn, m_name))
+            else:
+                main_method_refs.add(("", mr))
         for impl_name in mf.get("implemented_types", ()):
             impl_fqn = resolve_in_file(mf, impl_name) or impl_name
             main_impl_counts[impl_fqn] += 1
@@ -787,6 +815,7 @@ def _build_module_ir_from_facts(
                             ),
                             is_varargs=m["varargs"],
                             param_types=tuple(m.get("param_sig_types", ())),
+                            owner_fqn=top_fqn,
                         )
                     )
 
@@ -802,8 +831,6 @@ def _build_module_ir_from_facts(
             methods_by_name[m["name"]].append(m)
 
         for mname, decls in methods_by_name.items():
-            if mname in main_method_refs:
-                continue
             is_overloaded = len(decls) > 1
             arity_freq: Dict[Tuple[str, int], int] = defaultdict(int)
             for m in decls:
@@ -816,6 +843,13 @@ def _build_module_ir_from_facts(
                 owner = m["owner"]
                 owner_fqn = _make_fqn(pkg, owner)
                 owner_subtypes = subtypes_fqn_map.get(owner_fqn, set())
+                # FQN-scoped method reference check (demo.right.Helper::fn never masks demo.left.Helper.fn)
+                if (
+                    (owner_fqn, mname) in main_method_refs
+                    or ("", mname) in main_method_refs
+                    or any((sub, mname) in main_method_refs for sub in owner_subtypes)
+                ):
+                    continue
                 same_arity_ov = arity_freq[(owner, m["arity"])] > 1
                 param_sigs = m.get("param_sig_types", [])
                 main_c = _match_method_call_sites(
@@ -862,10 +896,23 @@ def _build_module_ir_from_facts(
                         test_calls=test_c,
                         is_varargs=m["varargs"],
                         param_types=tuple(param_sigs),
+                        owner_fqn=owner_fqn,
                     )
                 )
 
-        # Nested types (FQN-keyed reference counts)
+        # Track nested types exposed in public/protected method signatures of their enclosing class
+        public_exposed_nested: Set[Tuple[str, str]] = set()
+        for m in f["methods"]:
+            if m["vis"] in ("public", "protected"):
+                for t_used in (
+                    *m.get("ret_types", ()),
+                    *m.get("param_types", ()),
+                    *m.get("thrown_types", ()),
+                ):
+                    simple_t = t_used.split(".")[-1]
+                    public_exposed_nested.add((m["owner"], simple_t))
+
+        # Nested types (FQN-keyed reference counts + fluent return-type propagation)
         for nt in f["nested_types"]:
             nt_fqn = _make_fqn(pkg, f"{nt['owner']}.{nt['name']}") if nt["owner"] else _make_fqn(pkg, nt["name"])
             same_refs = 0
@@ -889,6 +936,7 @@ def _build_module_ir_from_facts(
                     line=nt["line"],
                     same_pkg_refs=same_refs,
                     cross_pkg_refs=cross_refs,
+                    exposed_in_public_api=(nt["owner"], nt["name"]) in public_exposed_nested,
                 )
             )
 
@@ -953,6 +1001,7 @@ def _build_module_ir_from_facts(
                     supertypes=tuple(tt.get("supertypes", ())),
                     has_close_method=bool(tt.get("has_close", False)),
                     close_refs=tuple(tt.get("close_refs", ())),
+                    closed_fields=tuple(tt.get("closed_fields", ())),
                     close_has_calls=bool(tt.get("close_has_calls", False)),
                     is_functional_interface=bool(tt.get("functional", False)),
                     main_impl_count=main_impl_counts.get(tt_fqn, 0),

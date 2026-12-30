@@ -48,6 +48,10 @@ def check_cycles(ir: ModuleIR) -> List[Finding]:
         if node not in indices:
             strongconnect(node)
 
+    files_by_pkg: Dict[str, List[str]] = defaultdict(list)
+    for fm in ir.files:
+        files_by_pkg[fm.pkg].append(fm.path)
+
     findings: List[Finding] = []
     for comp in sccs:
         comp_set = set(comp)
@@ -62,6 +66,7 @@ def check_cycles(ir: ModuleIR) -> List[Finding]:
         cheapest = internal_edges[:3]
         cut_summary = ", ".join(f"{u}->{v} ({cnt} import(s))" for cnt, u, v, _ in cheapest)
         anchor = cheapest[0][3]
+        affected = tuple(sorted({p for pkg in comp for p in files_by_pkg.get(pkg, ())} | {anchor.path}))
         findings.append(
             Finding(
                 rule="package-cycle",
@@ -71,6 +76,7 @@ def check_cycles(ir: ModuleIR) -> List[Finding]:
                 message=f"Circular dependency across {len(comp)} subpackages: {' <-> '.join(comp)}",
                 hint=f"Cheapest edges to break: {cut_summary}",
                 fingerprint=f"package-cycle|{'|'.join(comp)}",
+                affected_files=affected,
             )
         )
     return findings

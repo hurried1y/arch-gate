@@ -80,7 +80,7 @@ def check_unclosed_resource_owners(ir: ModuleIR) -> List[Finding]:
 
         rel = normalize_rel_path(fl.path, ir.target_dir)
         if owner.has_close_method:
-            if fl.name not in owner.close_refs:
+            if fl.name not in owner.closed_fields:
                 kind_msg = "an empty `close()`" if (not owner.close_has_calls and not owner.close_refs) else "`close()`"
                 findings.append(
                     Finding(

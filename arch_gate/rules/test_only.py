@@ -2,7 +2,7 @@
 
 from typing import List
 
-from arch_gate.ir import Finding, ModuleIR
+from arch_gate.ir import Finding, ModuleIR, normalize_rel_path
 
 
 def check_test_only(ir: ModuleIR) -> List[Finding]:
@@ -28,6 +28,8 @@ def check_test_only(ir: ModuleIR) -> List[Finding]:
             label = f"public method `{sym.owner}.{sym.name}({sym.arity} args)`{suffix}"
             hint = "Delete if unused in production or assert via observable production behavior in tests."
 
+        owner_id = sym.owner_fqn or normalize_rel_path(sym.path, ir.target_dir)
+        sig_params = ",".join(sym.param_types) if sym.param_types else str(sym.arity)
         findings.append(
             Finding(
                 rule="test-only-api",
@@ -36,7 +38,7 @@ def check_test_only(ir: ModuleIR) -> List[Finding]:
                 line=sym.line,
                 message=f"Test-only {label}: main=0, test={sym.test_calls}",
                 hint=hint,
-                fingerprint=f"test-only-api|{sym.owner}.{sym.name}/{sym.arity}",
+                fingerprint=f"test-only-api|{owner_id}#{sym.name}({sig_params})",
             )
         )
     return findings

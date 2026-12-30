@@ -12,6 +12,12 @@ def check_type_cycles(ir: ModuleIR) -> List[Finding]:
         if edge.src_pkg == edge.dst_pkg and edge.src_type != edge.dst_type:
             edges_by_pkg[edge.src_pkg].append(edge)
 
+    type_paths: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+    for tt in ir.top_level_types:
+        type_paths[(tt.rel_pkg, tt.name)].add(tt.path)
+    for fm in ir.files:
+        type_paths[(fm.pkg, fm.top_name)].add(fm.path)
+
     findings: List[Finding] = []
     for pkg in sorted(edges_by_pkg):
         pkg_edges = edges_by_pkg[pkg]
@@ -71,6 +77,12 @@ def check_type_cycles(ir: ModuleIR) -> List[Finding]:
                     break
             if anchor is None:
                 continue
+            affected_set: Set[str] = {anchor.path}
+            for u in comp:
+                affected_set.update(type_paths.get((pkg, u), ()))
+                for v in sorted(adj.get(u, ())):
+                    if v in comp_set and (u, v) in edge_map:
+                        affected_set.add(edge_map[(u, v)].path)
             findings.append(
                 Finding(
                     rule="type-cycle",
@@ -80,6 +92,7 @@ def check_type_cycles(ir: ModuleIR) -> List[Finding]:
                     message=f"Same-package class cycle in `{pkg}`: {' <-> '.join(comp)}",
                     hint="Break mutual type dependency by extracting a shared model/interface or inverting one direction.",
                     fingerprint=f"type-cycle|{pkg}|{'|'.join(comp)}",
+                    affected_files=tuple(sorted(affected_set)),
                 )
             )
     return findings

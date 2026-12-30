@@ -27,30 +27,30 @@ def _resolve_target_type(
     top_by_name: Dict[str, List[TopLevelTypeDecl]],
     top_by_fqn: Dict[str, TopLevelTypeDecl],
 ) -> Optional[TopLevelTypeDecl]:
-    """Resolves a simple type name via explicit imports, same-package types, or wildcard imports."""
+    """Resolves a signature type strictly via FQN, explicit import, same-package, or wildcard import."""
+    # 1. Qualified type name (e.g. `java.util.Date` vs `demo.internal.Date`) -> exact FQN lookup only!
+    if "." in tname:
+        return top_by_fqn.get(tname)
+
     cands = top_by_name.get(tname)
     if not cands:
         return None
-    # 1. Explicit import `a.b.Type`
+    # 2. Explicit single-type import `a.b.Type`
     for imp in file_imports:
         if not imp.endswith(".*") and imp.endswith("." + tname):
-            found = top_by_fqn.get(imp)
-            if found is not None:
-                return found
-    # 2. Same-file or same-package declaration (Java's own resolution order after explicit single-type import)
+            return top_by_fqn.get(imp)
+    # 3. Same-file or same-package declaration
     for c in cands:
         if c.pkg == owner.pkg:
             return c
-    # 3. Wildcard import `a.b.*`
+    # 4. Wildcard import `a.b.*`
     for imp in file_imports:
         if imp.endswith(".*"):
             pkg_prefix = imp[:-2]
             found = top_by_fqn.get(f"{pkg_prefix}.{tname}")
             if found is not None:
                 return found
-    # 4. Unique candidate in module (for inline FQN references without import)
-    if len(cands) == 1:
-        return cands[0]
+    # Never guess an unimported type from another package by simple name (avoids JDK/third-party collisions)
     return None
 
 
@@ -86,7 +86,8 @@ def check_api_type_leak(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
         )
         for slot_name, type_names in slots:
             for tname in type_names:
-                if tname == sig.owner:
+                simple_name = tname.split(".")[-1]
+                if simple_name == sig.owner and ("." not in tname or tname == f"{owner.pkg}.{owner.name}"):
                     continue
                 target_type = _resolve_target_type(tname, owner, file_imps, top_by_name, top_by_fqn)
                 if target_type is None:
@@ -100,11 +101,12 @@ def check_api_type_leak(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
                 if not reason:
                     continue
 
-                dedup_key = (sig.path, sig.line, sig.name, tname)
+                dedup_key = (sig.path, sig.line, sig.name, target_type.name)
                 if dedup_key in seen:
                     continue
                 seen.add(dedup_key)
                 rel = normalize_rel_path(sig.path, ir.target_dir)
+                target_fqn = f"{target_type.pkg}.{target_type.name}" if target_type.pkg else target_type.name
                 findings.append(
                     Finding(
                         rule="api-type-leak",
@@ -112,10 +114,11 @@ def check_api_type_leak(ir: ModuleIR, cfg: GateConfig) -> List[Finding]:
                         path=sig.path,
                         line=sig.line,
                         message=(
-                            f"Public signature `{sig.owner}.{sig.name}` exposes `{tname}` ({reason}) in {slot_name}"
+                            f"Public signature `{sig.owner}.{sig.name}` exposes `{target_type.name}` "
+                            f"({reason}) in {slot_name}"
                         ),
                         hint="Expose a public boundary model/interface instead of leaking internal types.",
-                        fingerprint=f"api-type-leak|{rel}|{sig.owner}.{sig.name}|{tname}",
+                        fingerprint=f"api-type-leak|{rel}|{sig.owner}.{sig.name}|{target_fqn}",
                     )
                 )
     return findings

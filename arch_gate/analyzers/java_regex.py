@@ -228,7 +228,7 @@ def _strip_package_and_imports(clean_src: str) -> str:
 
 def _extract_upper_types(text: str) -> Tuple[str, ...]:
     seen: List[str] = []
-    for tok in _UPPER_IDENT_PAT.findall(text):
+    for tok in re.findall(r"\b(?:[a-z][a-z0-9_]*\.)+[A-Z]\w*\b|\b[A-Z]\w*\b", text):
         if tok not in seen:
             seen.append(tok)
     return tuple(seen)
@@ -297,10 +297,10 @@ def _scan_file_calls_once(
             method_out[name][arity] += 1
 
 
-def _extract_close_body_info(clean_src: str) -> Tuple[bool, Tuple[str, ...], bool]:
+def _extract_close_body_info(clean_src: str) -> Tuple[bool, Tuple[str, ...], Tuple[str, ...], bool]:
     m = re.search(r"\bvoid\s+close\s*\(\s*\)\s*(?:throws[^{]+)?\{", clean_src)
     if not m:
-        return False, (), False
+        return False, (), (), False
     pos = m.end()
     depth = 1
     n = len(clean_src)
@@ -313,8 +313,13 @@ def _extract_close_body_info(clean_src: str) -> Tuple[bool, Tuple[str, ...], boo
         pos += 1
     body = clean_src[m.end() : max(m.end(), pos - 1)]
     refs = tuple(dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*\b", body)))
+    closed = tuple(
+        dict.fromkeys(
+            re.findall(r"\b(?:this\.)?(\w+)\s*\.\s*(?:close|shutdown|shutdownNow|release|dispose|disconnect|stop)\s*\(", body)
+        )
+    )
     has_calls = "(" in body
-    return True, refs, has_calls
+    return True, refs, closed, has_calls
 
 
 def _index_file_impls(clean_src: str, impl_counts: Dict[str, int]) -> None:
@@ -534,7 +539,7 @@ def _analyze_one_regex_with_index(
         raw_lines = raw.splitlines()
         clean_lines = clean.splitlines()
         body_clean = gidx["main_bodies"].get(path, _strip_package_and_imports(clean))
-        has_close, close_refs, close_has_calls = _extract_close_body_info(clean)
+        has_close, close_refs, closed_fields, close_has_calls = _extract_close_body_info(clean)
 
         # All top-level types declared in this file (including package-private sibling types!)
         primary_kind = ""
@@ -575,6 +580,7 @@ def _analyze_one_regex_with_index(
                     supertypes=t_supers,
                     has_close_method=has_close if t_name == top_name else False,
                     close_refs=close_refs if t_name == top_name else (),
+                    closed_fields=closed_fields if t_name == top_name else (),
                     close_has_calls=close_has_calls if t_name == top_name else False,
                     is_functional_interface=is_func,
                     main_impl_count=main_impl_counts.get(t_name, 0) if t_kind == "interface" else 0,
@@ -682,6 +688,7 @@ def _analyze_one_regex_with_index(
                             main_calls=_sum_matching_calls(combined_main, arity, is_varargs),
                             test_calls=_sum_matching_calls(test_ctor_calls.get(top_name, {}), arity, is_varargs),
                             is_varargs=is_varargs,
+                            owner_fqn=f"{pkg}.{top_name}" if pkg else top_name,
                         )
                     )
 
@@ -742,6 +749,7 @@ def _analyze_one_regex_with_index(
                         main_calls=_sum_matching_calls(m_main, arity, is_varargs),
                         test_calls=_sum_matching_calls(m_test, arity, is_varargs),
                         is_varargs=is_varargs,
+                        owner_fqn=f"{pkg}.{top_name}" if pkg else top_name,
                     )
                 )
 

@@ -23,6 +23,7 @@ class Finding:
     message: str
     hint: str = ""
     fingerprint: str = ""
+    affected_files: Tuple[str, ...] = ()
 
     def effective_fingerprint(self, base_dir: str = "") -> str:
         if self.fingerprint:
@@ -74,6 +75,7 @@ class SymbolDecl:
     test_calls: int
     is_varargs: bool = False
     param_types: Tuple[str, ...] = ()
+    owner_fqn: str = ""
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,7 @@ class NestedTypeDecl:
     line: int
     same_pkg_refs: int
     cross_pkg_refs: int
+    exposed_in_public_api: bool = False
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,7 @@ class TopLevelTypeDecl:
     supertypes: Tuple[str, ...] = ()
     has_close_method: bool = False
     close_refs: Tuple[str, ...] = ()
+    closed_fields: Tuple[str, ...] = ()
     close_has_calls: bool = False
     is_functional_interface: bool = False
     main_impl_count: int = 0
