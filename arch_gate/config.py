@@ -245,7 +245,7 @@ def render_sample_config(base_pkg: str, subpackages: Set[str]) -> str:
             "",
             "# Optional forbidden external/cross-module import prefixes per subpackage (use `*` for all).",
             "# forbidden_imports:",
-            "#   model: [java.sql, javax.sql, org.springframework]",
+            "#   model: [java.sql, javax.sql]",
         ]
     )
     return "\n".join(lines) + "\n"

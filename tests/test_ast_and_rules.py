@@ -39,7 +39,7 @@ def run_git(cwd: str, *args: str) -> None:
         raise AssertionError(f"git {' '.join(args)} failed: {res.stdout}\n{res.stderr}")
 
 
-class ArchGateV02Test(unittest.TestCase):
+class ArchGateExtendedTest(unittest.TestCase):
 
     def test_ast_and_regex_parity_plus_java17_edge_cases(self):
         modes = ["regex"] + (["ast"] if is_jdk_ast_available() else [])
@@ -184,7 +184,7 @@ rule_severities:
   type-cycle: ERROR
   top-level-visibility: WARN
 forbidden_imports:
-  model: [java.sql, org.springframework]
+  model: [java.sql, javax.sql]
   "*": [java.util.Date]
 """,
             )

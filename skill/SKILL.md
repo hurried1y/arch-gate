@@ -1,27 +1,24 @@
 ---
 name: arch-gate
-description: Enforce cross-file module architecture boundaries (package/type DAG cycles, layer & forbidden-import rules, test-only production APIs, nested/top-level visibility, and class bloat) at the end of each development phase.
+description: Enforce cross-file Java module architecture boundaries including package and class DAG cycles, layer and forbidden-import rules, test-only production APIs, nested and top-level visibility, and class size/fan-out limits.
 ---
 
 # Arch Gate
 
-Run cross-file architecture checks before committing a phase or opening a PR:
+Run cross-file architecture checks before committing changes or opening a pull request:
 
 ```bash
 python3 -m arch_gate <target_java_dir> --format agent --strict
 ```
 
-Useful flags:
-- `--baseline .arch-gate-baseline.json` — adopt in legacy modules so only newly introduced debt fails.
-- `--changed-only` / `--diff-base origin/main` — gate only findings touching changed files while still running full cross-file analysis.
-- `--analyzer auto|ast|regex` — defaults to JDK 17+ `javac` AST (`TreePathScanner`) with zero build deps, falling back to `regex` automatically.
-- `--format mermaid` — export the subpackage dependency DAG (with cycle/layer violation highlights) for docs or PR descriptions.
+Common options:
+- `--baseline .arch-gate-baseline.json` — suppress pre-existing findings and block only newly introduced violations.
+- `--changed-only` / `--diff-base origin/main` — scope reported findings to modified files while still running full cross-file analysis.
+- `--analyzer auto|ast|regex` — use JDK 17+ `javac` AST parsing with zero build dependencies, falling back to `regex` automatically.
+- `--format mermaid` — export the subpackage dependency DAG with cycle and layer-violation highlights.
 
-## Workflow
+## Usage Guidelines
 
-1. **Before writing code in a new module**: Freeze the package DAG, layer boundaries, and forbidden imports in `.arch-gate.yml` using [contract-freeze.md](templates/contract-freeze.md).
-2. **At the end of every small phase (2-3 commits)**:
-   - Run `arch-gate` with `--format agent --strict` and clear all `ERROR` findings (`package-cycle`, `layer-boundary`, `forbidden-import`, `test-only-api`, `over-exposed-type`).
-   - Run single-file formatting/linting (e.g. `java-format`) alongside it.
-   - Complete the 3-question trim pass in [phase-review.md](templates/phase-review.md).
-3. **Hard rule on tests**: When changing a production constructor or method signature, update test callers directly. Never leave a compatibility overload or `protected` hook in `src/main` solely for tests.
+1. **Define module boundaries**: Declare allowed subpackage dependencies and forbidden imports in `.arch-gate.yml` (see [contract-freeze.md](templates/contract-freeze.md)).
+2. **Gate before commit**: Run `arch-gate` with `--format agent --strict`, resolve all `ERROR` findings (`package-cycle`, `layer-boundary`, `forbidden-import`, `test-only-api`, `over-exposed-type`), and review the checklist in [architecture-review.md](templates/architecture-review.md).
+3. **Keep production APIs decoupled from tests**: When changing a production constructor or method signature, update test callers directly instead of keeping compatibility overloads or `protected` hooks in `src/main`.

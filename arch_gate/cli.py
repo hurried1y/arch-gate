@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _expand_targets(raw_targets: List[str], explicit_config: Optional[str]) -> List[str]:
-    """Expands workspace roots containing .arch-gate.yml `modules:` or Maven/Gradle submodules."""
+    """Expands workspace roots containing .arch-gate.yml `modules:` or `*/src/main/java` submodules."""
     expanded: List[str] = []
     for raw in raw_targets:
         abs_dir = os.path.abspath(raw)

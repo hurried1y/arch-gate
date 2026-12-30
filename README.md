@@ -1,58 +1,53 @@
 # arch-gate
 
-Zero-build-dependency, sub-second cross-file architecture gate for Java modules and AI coding agents.
+Zero-build-dependency, sub-second cross-file architecture gate for Java modules.
 
-## Why arch-gate?
+## Overview
 
-Single-file linters (`Checkstyle`, `PMD`, `java-format`) guard formatting and local style, while `ArchUnit` requires compiling the full Maven/Gradle project and maintaining Java test suites. In fast iterative or AI-assisted (vibe coding) workflows, structural drift happens **between files**—and goes unnoticed until a painful refactor:
+`arch-gate` analyzes cross-file module structure directly from Java source trees without compiling the project or resolving external build dependencies.
 
-| Problem | Single-file Linters | ArchUnit | **arch-gate** |
-| --- | --- | --- | --- |
-| Cross-package circular dependencies (`package-cycle`) | No | Full Maven/Gradle build | **<0.5s, zero build deps** |
-| Same-package class cycles (`type-cycle`) | No | Custom rules | **Built-in Tarjan SCC** |
-| Declarative layer boundaries & forbidden imports (`.arch-gate.yml`) | No | Java test code | **<0.5s, YAML config** |
-| Production APIs polluted by test-only constructors/overloads/`protected` hooks | Partial | Custom rules | **Built-in (`main` vs `test`)** |
-| Over-exposed nested & top-level `public` classes | Single-file guess | Custom rules | **Built-in cross-file scan** |
-| Legacy repo adoption & PR incremental gating | Rare | Manual freeze | **Portable `--baseline` + `--changed-only` / `--diff-base`** |
-| AI coding agent output, GitHub SARIF, & Mermaid DAG diagrams | Human / XML | JUnit stacktrace | **`--format agent \| sarif \| mermaid`** |
+Key capabilities:
+- **Package & class cycle detection**: Tarjan SCC across subpackages (`package-cycle`, with cheapest edges to break) and within a subpackage (`type-cycle`).
+- **Declarative boundaries**: Enforces allowed subpackage dependencies (`layers`) and blocked import prefixes (`forbidden_imports`) from `.arch-gate.yml`.
+- **Test-only API & visibility checks**: Detects `src/main` constructors, overloads, and `protected` hooks referenced only from `src/test`, plus over-exposed nested and top-level `public` types.
+- **Module size & fan-out checks**: Flags oversized classes, high cross-subpackage fan-out, and excessive nested types.
+- **Incremental adoption**: Portable relative-path `--baseline` snapshots and git-diff scoping (`--changed-only`, `--diff-base`).
+- **Multiple outputs**: Human-readable reports, compact `--format agent` lines, JSON, SARIF 2.1.0, and Mermaid DAG flowcharts.
 
-Pair `arch-gate` (module architecture boundary) with a single-file linter such as `java-format` or Checkstyle (formatting & per-file hygiene).
+## Java Analyzers
 
-## Two Zero-Dependency Java Backends
+`arch-gate` requires **Python 3.9+** with zero third-party runtime dependencies and provides two Java backends:
 
-`arch-gate` requires **Python 3.9+** with zero third-party runtime dependencies:
+- **`javac-ast` (`--analyzer auto`, default when JDK 17+ is available)**: Parses sources via the JDK's built-in `javax.tools.JavaCompiler` (`JavacTask.parse()` + `TreePathScanner`) with `-proc:none -implicit:none` and an empty classpath. The extractor is compiled once and cached in the OS temp directory. Supports Java 17+ `record` types, text blocks, varargs, multi-annotation `@Override`, parameterized annotations, `super(...)` constructor calls, and inline fully-qualified type references.
+- **`regex` (`--analyzer regex`, automatic fallback without JDK 17+)**: Pure Python standard-library parser with no JDK requirement.
 
-- **`javac-ast` (`--analyzer auto`, default when JDK 17+ is on `PATH`)**: Uses the JDK's built-in `javax.tools.JavaCompiler` (`JavacTask.parse()` + `TreePathScanner`) with empty classpath (`-proc:none -implicit:none`)—**no Maven/Gradle compilation required**. The extractor is compiled once and cached in the OS temp directory (`arch-gate-ast-<sha256>`). Handles Java 17+ `record`s, text blocks (`"""`), varargs, multi-annotation `@Override`, parameterized annotations, `super(...)` constructor calls, and inline fully-qualified references without imports.
-- **`regex` (`--analyzer regex`, automatic fallback when no JDK 17+ is installed)**: Pure Python standard-library fallback with zero JDK requirement.
+### Benchmark (104 files, 8 subpackages, Apple Silicon, warm cache)
 
-### Speed (104-file, 8-subpackage Java module, Apple Silicon, warm cache)
-
-| Backend | Files | Subpackages | Elapsed | Build Deps |
+| Backend | Files | Subpackages | Elapsed | Build Dependencies |
 | --- | ---: | ---: | ---: | --- |
 | `javac-ast` (JDK 17 `TreePathScanner`) | 104 | 8 | **0.19s** | None (JDK only) |
-| `regex` (pure Python stdlib) | 104 | 8 | **0.10s** | None |
+| `regex` (Python stdlib) | 104 | 8 | **0.10s** | None |
 
 ## Installation
 
 ```bash
-# Run directly from checkout (zero install)
+# Run directly from checkout
 python3 -m arch_gate examples/order-service --show-dag --strict
 
-# Install editable or via pip / pipx
+# Install via pip / pipx
 pip install -e .
-# or: pipx install .
 arch-gate examples/order-service --show-dag --strict
 ```
 
 ## Quickstart
 
-### 1. Generate a starter contract (`.arch-gate.yml`)
+### 1. Generate a configuration file (`.arch-gate.yml`)
 
 ```bash
 arch-gate path/to/src/main/java/com/example/mymodule --init-config > .arch-gate.yml
 ```
 
-Full `.arch-gate.yml` reference:
+Configuration reference:
 
 ```yaml
 base_package: com.example.mymodule
@@ -64,7 +59,7 @@ ignore_rules: []
 ignore_paths: [generated/]
 public_api_packages: [(root)]
 
-# Optional per-rule severity override: ERROR | WARN | OFF
+# Per-rule severity override: ERROR | WARN | OFF
 rule_severities:
   type-cycle: ERROR
   top-level-visibility: WARN
@@ -82,9 +77,9 @@ layers:
   model: []
   enums: []
 
-# Block forbidden external or cross-module import prefixes per subpackage (or `*` for all)
+# Blocked external or cross-module import prefixes per subpackage (or `*` for all)
 forbidden_imports:
-  model: [java.sql, javax.sql, org.springframework]
+  model: [java.sql, javax.sql]
   "*": [java.util.Date]
 
 # Optional multi-module workspace list (relative to .arch-gate.yml)
@@ -95,53 +90,53 @@ forbidden_imports:
 
 ### 2. Multi-module workspaces
 
-Pass multiple module directories, point at a Maven/Gradle root containing `*/src/main/java`, or declare `modules:` in `.arch-gate.yml`:
+Pass multiple directories, point at a workspace root containing `*/src/main/java` submodules, or list `modules:` in `.arch-gate.yml`:
 
 ```bash
-arch-gate path/to/multi-module-repo --strict
+arch-gate path/to/workspace --strict
 arch-gate mod-a/src/main/java mod-b/src/main/java --format json
 ```
 
-### 3. Adopt in legacy repos with portable `--baseline`
+### 3. Baseline snapshots (`--baseline`)
 
-Fingerprints use portable module-relative paths so `.arch-gate-baseline.json` can be committed to Git and shared across developers and CI:
+Fingerprints use module-relative POSIX paths so `.arch-gate-baseline.json` is portable across machines and CI environments:
 
 ```bash
-# Snapshot current debt once
+# Write baseline snapshot
 arch-gate path/to/module --write-baseline .arch-gate-baseline.json
 
-# Gate every PR / phase against the baseline (only new debt fails)
+# Gate against baseline (only unsuppressed findings are reported)
 arch-gate path/to/module --baseline .arch-gate-baseline.json --strict
 ```
 
-### 4. Incremental PR / working-tree gating (`--changed-only`, `--diff-base`)
+### 4. Incremental git-diff gating (`--changed-only`, `--diff-base`)
 
-Still analyzes the **full module** for accurate cross-file cycles and reference counts, then reports only findings touching changed files (or cycles touching a changed subpackage):
+Analyzes the entire module for accurate cross-file edges and reference counts, then filters output to findings touching changed files (or package cycles involving a changed subpackage):
 
 ```bash
-# Uncommitted working tree + staged + untracked files
+# Uncommitted working tree, staged, and untracked files
 arch-gate path/to/module --changed-only --strict
 
-# PR diff against main branch
+# Diff against a base ref
 arch-gate path/to/module --diff-base origin/main --format agent --strict
 ```
 
-### 5. Output formats: AI Agents, SARIF, JSON, & Mermaid DAG
+### 5. Output formats
 
 ```bash
-# Compact output for coding agents (one finding per line + fix hint)
+# Compact one-line-per-finding format with fix hints
 arch-gate examples/order-service --format agent --strict
 
-# SARIF 2.1.0 for GitHub Code Scanning
+# SARIF 2.1.0 report
 arch-gate examples/order-service --format sarif > arch-gate.sarif
 
 # Mermaid flowchart highlighting cycles (red) and layer violations (orange)
 arch-gate examples/order-service --format mermaid
 ```
 
-## Built-in Rules
+## Rules
 
-| Rule ID | Default Severity | What it catches |
+| Rule ID | Default Severity | Description |
 | --- | --- | --- |
 | `package-cycle` | `ERROR` | Subpackage circular dependencies (Tarjan SCC) with cheapest import edges to cut. |
 | `layer-boundary` | `ERROR` | Imports or inline FQNs violating allowed targets in `.arch-gate.yml` `layers:`. |
@@ -149,18 +144,16 @@ arch-gate examples/order-service --format mermaid
 | `type-cycle` | `WARN` | Circular class-level dependencies within the same subpackage (Tarjan SCC). |
 | `test-only-api` | `ERROR` / `WARN` | Constructors, method overloads, `protected` hooks, or helpers in `src/main` with `main=0, test>0`. |
 | `over-exposed-type` | `ERROR` / `WARN` | Nested `public`/`protected` classes with zero external or cross-package production references. |
-| `top-level-visibility` | `WARN` | Top-level `public` classes in internal subpackages (outside `public_api_packages`) only used in-package. |
+| `top-level-visibility` | `WARN` | Top-level `public` classes in internal subpackages (outside `public_api_packages`) referenced only in-package. |
 | `module-bloat` | `WARN` | Classes exceeding `max_lines`, `max_fan_out`, or `max_nested_types`. |
 
-Every rule's severity can be tuned to `ERROR`, `WARN`, or `OFF` via `rule_severities:` in `.arch-gate.yml`.
+Any rule's severity can be set to `ERROR`, `WARN`, or `OFF` via `rule_severities:` in `.arch-gate.yml`.
 
-## GitHub Action
-
-Drop `arch-gate` directly into CI (with optional SARIF Code Scanning upload and PR `--diff-base`):
+## CI Action
 
 ```yaml
 - name: Architecture Gate
-  uses: hurried1y/arch-gate@v0.2.0
+  uses: hurried1y/arch-gate@main
   with:
     target: path/to/src/main/java/com/example/mymodule
     baseline: .arch-gate-baseline.json
@@ -171,17 +164,7 @@ Drop `arch-gate` directly into CI (with optional SARIF Code Scanning upload and 
 
 ## Agent Skill
 
-`skill/SKILL.md` bundles the 4-step anti-rework workflow for AI coding agents (Antigravity, Claude Code, Codex):
-1. Freeze a 1-page package DAG & domain contract (`.arch-gate.yml` + `skill/templates/contract-freeze.md`).
-2. Run `arch-gate --format agent --strict` at the end of every small phase.
-3. Perform a 3-question trim check (`skill/templates/phase-review.md`).
-4. Keep a living design doc with clean session handoff state.
-
-## Roadmap
-
-- **v0.1**: Zero-dependency Python CLI, 5 Java cross-file rules, `.arch-gate.yml`, `--baseline`, `human/agent/json/sarif`, Agent Skill.
-- **v0.2 (current)**: Zero-build-dependency JDK 17+ `javac` `TreePathScanner` AST backend (`--analyzer auto|ast|regex`), portable relative baselines, `--changed-only`/`--diff-base`, Mermaid DAG export, `forbidden-import` / `type-cycle` / `top-level-visibility`, `rule_severities`, multi-module workspaces, and GitHub Action.
-- **v0.3**: Additional language analyzers (`go`, `typescript`, `python`) sharing the same `ModuleIR` and rule engine.
+`skill/SKILL.md` provides a concise instruction set and markdown templates (`skill/templates/`) for integrating `arch-gate` into automated coding workflows.
 
 ## Development
 

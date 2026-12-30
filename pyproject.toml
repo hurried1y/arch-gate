@@ -9,7 +9,7 @@ description = "Zero-build-dependency, 1-second cross-file architecture gate for 
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
-keywords = ["architecture", "static-analysis", "java", "dag", "javac", "sarif", "agent-skill", "vibe-coding"]
+keywords = ["architecture", "static-analysis", "java", "dag", "javac", "sarif", "agent-skill"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
