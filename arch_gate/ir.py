@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 import os
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Tuple
 
 
 def normalize_rel_path(path: str, base_dir: str) -> str:
@@ -69,6 +69,32 @@ class SymbolDecl:
 
 
 @dataclass(frozen=True)
+class FieldDecl:
+    owner: str
+    owner_pkg: str
+    name: str
+    type_name: str
+    visibility: str
+    is_static: bool
+    is_final: bool
+    path: str
+    line: int
+
+
+@dataclass(frozen=True)
+class MethodSignatureDecl:
+    owner: str
+    owner_pkg: str
+    name: str
+    visibility: str
+    return_types: Tuple[str, ...]
+    param_types: Tuple[str, ...]
+    thrown_types: Tuple[str, ...]
+    path: str
+    line: int
+
+
+@dataclass(frozen=True)
 class NestedTypeDecl:
     owner: str
     name: str
@@ -93,6 +119,11 @@ class TopLevelTypeDecl:
     same_pkg_refs: int
     cross_pkg_refs: int
     is_abstract: bool = False
+    supertypes: Tuple[str, ...] = ()
+    has_close_method: bool = False
+    is_functional_interface: bool = False
+    main_impl_count: int = 0
+    test_impl_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -115,6 +146,8 @@ class ModuleIR:
     external_imports: List[ImportEdge] = field(default_factory=list)
     type_edges: List[TypeEdge] = field(default_factory=list)
     symbols: List[SymbolDecl] = field(default_factory=list)
+    fields: List[FieldDecl] = field(default_factory=list)
+    method_signatures: List[MethodSignatureDecl] = field(default_factory=list)
     nested_types: List[NestedTypeDecl] = field(default_factory=list)
     top_level_types: List[TopLevelTypeDecl] = field(default_factory=list)
     extra: Dict[str, object] = field(default_factory=dict)

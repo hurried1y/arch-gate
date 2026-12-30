@@ -30,6 +30,7 @@ from arch_gate.formatters import (
 from arch_gate.git_scope import collect_changed_java_files, filter_findings_by_changed_files
 from arch_gate.ir import Finding, ModuleIR
 from arch_gate.rules import evaluate_all_rules
+from arch_gate.rules.workspace import evaluate_workspace_rules, infer_module_name
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -214,6 +215,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("arch-gate: no .java files found in any target module", file=sys.stderr)
         return 2
 
+    # Evaluate cross-module dependency rules when scanning multiple modules
+    workspace_entry: Optional[Tuple[ModuleIR, List[Finding], List[Finding], int, int]] = None
+    if len(results) > 1:
+        ws_root = os.path.abspath(args.target_dirs[0]) if len(args.target_dirs) == 1 else cwd
+        ws_cfg_path = discover_config_path(ws_root, args.config)
+        ws_cfg = _apply_cli_overrides(load_config(ws_cfg_path), args)
+        named_modules = [(infer_module_name(r[0].target_dir), r[0]) for r in results]
+        ws_ir, ws_all = evaluate_workspace_rules(named_modules, ws_cfg, ws_root)
+        ws_after_bl = [f for f in ws_all if f.effective_fingerprint(ws_root) not in baseline_fps]
+        ws_suppressed = len(ws_all) - len(ws_after_bl)
+        ws_diff_filtered = 0
+        ws_active = ws_after_bl
+        if changed_files is not None:
+            ws_active = filter_findings_by_changed_files(ws_ir, ws_after_bl, changed_files)
+            ws_diff_filtered = len(ws_after_bl) - len(ws_active)
+        workspace_entry = (ws_ir, ws_all, ws_active, ws_suppressed, ws_diff_filtered)
+
     if args.init_config:
         ir = results[0][0]
         print(render_sample_config(ir.base_pkg, ir.subpackages), end="")
@@ -236,6 +254,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                         message=f.message,
                         hint=f.hint,
                         fingerprint=fp,
+                    )
+                )
+        if workspace_entry is not None:
+            ws_ir, ws_all, _, _, _ = workspace_entry
+            for f in ws_all:
+                all_fps_findings.append(
+                    Finding(
+                        rule=f.rule,
+                        severity=f.severity,
+                        path=f.path,
+                        line=f.line,
+                        message=f.message,
+                        hint=f.hint,
+                        fingerprint=f.effective_fingerprint(ws_ir.target_dir),
                     )
                 )
         count = write_baseline(args.write_baseline, all_fps_findings, base_dir=base_dir)
@@ -268,6 +300,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         combined_active = active_findings
     else:
         combined_active = []
+        ws_findings_out = workspace_entry[2] if workspace_entry is not None else []
         if args.format == "json":
             modules_payload = []
             for ir, _, active_f, suppressed, diff_filtered in results:
@@ -277,11 +310,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                         format_json(ir, active_f, suppressed, elapsed, cwd, changed_only_filtered=diff_filtered)
                     )
                 )
+            combined_active.extend(ws_findings_out)
+            ws_payload = (
+                json.loads(
+                    format_json(
+                        workspace_entry[0],
+                        workspace_entry[2],
+                        workspace_entry[3],
+                        elapsed,
+                        cwd,
+                        changed_only_filtered=workspace_entry[4],
+                    )
+                )
+                if workspace_entry is not None
+                else None
+            )
             print(
                 json.dumps(
                     {
                         "version": __version__,
                         "modules": modules_payload,
+                        "workspace": ws_payload,
                         "summary": {
                             "modules": len(results),
                             "errors": sum(1 for f in combined_active if f.severity == "ERROR"),
@@ -296,6 +345,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             merged_ir = ModuleIR(target_dir=cwd, base_pkg="")
             for _, _, active_f, _, _ in results:
                 combined_active.extend(active_f)
+            combined_active.extend(ws_findings_out)
             print(format_sarif(merged_ir, combined_active, cwd))
         else:
             chunks = []
@@ -319,6 +369,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                             changed_only_filtered=diff_filtered,
                         )
                     )
+            if workspace_entry is not None and (ws_findings_out or args.format == "mermaid" or args.show_dag):
+                ws_ir, _, ws_active, ws_supp, ws_df = workspace_entry
+                combined_active.extend(ws_active)
+                if args.format == "agent":
+                    chunks.append(format_agent(ws_ir, ws_active, ws_supp, elapsed, cwd, changed_only_filtered=ws_df))
+                elif args.format == "mermaid":
+                    chunks.append("%% workspace module DAG\n" + format_mermaid(ws_ir, ws_active))
+                else:
+                    chunks.append(
+                        format_human(
+                            ws_ir,
+                            ws_active,
+                            ws_supp,
+                            elapsed,
+                            cwd,
+                            show_dag=args.show_dag,
+                            changed_only_filtered=ws_df,
+                        )
+                    )
+            elif workspace_entry is not None:
+                combined_active.extend(ws_findings_out)
             print("\n\n".join(chunks))
 
     has_error = any(f.severity == "ERROR" for f in combined_active)

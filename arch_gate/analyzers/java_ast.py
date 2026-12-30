@@ -13,8 +13,10 @@ import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 
 from arch_gate.ir import (
+    FieldDecl,
     FileMetrics,
     ImportEdge,
+    MethodSignatureDecl,
     ModuleIR,
     NestedTypeDecl,
     SymbolDecl,
@@ -291,6 +293,8 @@ def analyze_java_module_ast(
     test_method_calls: Dict[str, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
     main_ctor_refs: Set[str] = set()
     main_method_refs: Set[str] = set()
+    main_impl_counts: Dict[str, int] = defaultdict(int)
+    test_impl_counts: Dict[str, int] = defaultdict(int)
     # type_name -> list of (path, pkg) where referenced in main
     main_type_ref_files: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
 
@@ -303,6 +307,8 @@ def analyze_java_module_ast(
                 main_method_calls[name][int(ar_s)] += cnt
         main_ctor_refs.update(mf["ctor_refs"])
         main_method_refs.update(mf["method_refs"])
+        for impl_name in mf.get("implemented_types", ()):
+            main_impl_counts[impl_name] += 1
         for tname in mf["type_refs"]:
             main_type_ref_files[tname].append((mf["path"], mf["pkg"]))
 
@@ -313,6 +319,8 @@ def analyze_java_module_ast(
         for name, arities in tf["method_calls"].items():
             for ar_s, cnt in arities.items():
                 test_method_calls[name][int(ar_s)] += cnt
+        for impl_name in tf.get("implemented_types", ()):
+            test_impl_counts[impl_name] += 1
 
     # 4. Build symbols, nested types, top-level types, type edges, and file metrics
     for f in target_facts:
@@ -420,6 +428,39 @@ def analyze_java_module_ast(
                 )
             )
 
+        # Top-level class fields
+        for fl in f.get("fields", ()):
+            ir.fields.append(
+                FieldDecl(
+                    owner=fl["owner"],
+                    owner_pkg=rel_pkg,
+                    name=fl["name"],
+                    type_name=fl["type"],
+                    visibility=fl["vis"],
+                    is_static=fl["static"],
+                    is_final=fl["final"],
+                    path=path,
+                    line=fl["line"],
+                )
+            )
+
+        # Public & protected method/constructor signatures for API boundary checks
+        for m in f["methods"]:
+            if m["vis"] in ("public", "protected"):
+                ir.method_signatures.append(
+                    MethodSignatureDecl(
+                        owner=m["owner"],
+                        owner_pkg=rel_pkg,
+                        name=m["name"],
+                        visibility=m["vis"],
+                        return_types=tuple(m.get("ret_types", ())),
+                        param_types=tuple(m.get("param_types", ())),
+                        thrown_types=tuple(m.get("thrown_types", ())),
+                        path=path,
+                        line=m["line"],
+                    )
+                )
+
         # Top-level types
         for tt in f["top_types"]:
             same_refs = 0
@@ -443,6 +484,11 @@ def analyze_java_module_ast(
                     same_pkg_refs=same_refs,
                     cross_pkg_refs=cross_refs,
                     is_abstract=tt["abstract"],
+                    supertypes=tuple(tt.get("supertypes", ())),
+                    has_close_method=bool(tt.get("has_close", False)),
+                    is_functional_interface=bool(tt.get("functional", False)),
+                    main_impl_count=main_impl_counts.get(tt["name"], 0),
+                    test_impl_count=test_impl_counts.get(tt["name"], 0),
                 )
             )
 

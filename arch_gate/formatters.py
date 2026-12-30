@@ -202,13 +202,13 @@ def format_mermaid(ir: ModuleIR, findings: List[Finding]) -> str:
     layer_violation_edges: Set[Tuple[str, str]] = set()
 
     for f in findings:
-        if f.rule == "package-cycle" and f.fingerprint.startswith("package-cycle|"):
+        if f.rule in ("package-cycle", "module-cycle") and "|" in f.fingerprint:
             comp = set(f.fingerprint.split("|")[1:])
             cycle_nodes.update(comp)
             for src, dst in edge_counts:
                 if src in comp and dst in comp:
                     cycle_edges.add((src, dst))
-        elif f.rule == "layer-boundary" and f.fingerprint.startswith("layer-boundary|"):
+        elif f.rule in ("layer-boundary", "module-boundary") and "|" in f.fingerprint:
             parts = f.fingerprint.split("|")
             if len(parts) >= 2 and "->" in parts[1]:
                 src, dst = parts[1].split("->", 1)

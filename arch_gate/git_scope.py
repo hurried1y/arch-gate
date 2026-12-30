@@ -73,7 +73,7 @@ def filter_findings_by_changed_files(
         if os.path.realpath(f.path) in norm_changed:
             filtered.append(f)
             continue
-        if f.rule == "package-cycle" and f.fingerprint.startswith("package-cycle|"):
+        if f.rule in ("package-cycle", "module-cycle") and "|" in f.fingerprint:
             cycle_pkgs = set(f.fingerprint.split("|")[1:])
             if cycle_pkgs & changed_pkgs:
                 filtered.append(f)

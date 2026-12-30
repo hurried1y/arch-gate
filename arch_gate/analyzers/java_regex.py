@@ -7,8 +7,10 @@ import re
 from typing import Dict, List, Optional, Set, Tuple
 
 from arch_gate.ir import (
+    FieldDecl,
     FileMetrics,
     ImportEdge,
+    MethodSignatureDecl,
     ModuleIR,
     NestedTypeDecl,
     SymbolDecl,
@@ -213,6 +215,40 @@ def _strip_package_and_imports(clean_src: str) -> str:
     return re.sub(r"(?m)^\s*(?:package|import)\s+[^\n;]+;", "", clean_src)
 
 
+def _extract_upper_types(text: str) -> Tuple[str, ...]:
+    seen: List[str] = []
+    for tok in re.findall(r"\b[A-Z]\w*\b", text):
+        if tok not in seen:
+            seen.append(tok)
+    return tuple(seen)
+
+
+def _extract_supertypes_regex(header: str) -> Tuple[str, ...]:
+    supers: List[str] = []
+    for kw in ("extends", "implements"):
+        m = re.search(rf"\b{kw}\s+([^{{]+?)(?=\b(?:implements|permits)\b|$)", header)
+        if not m:
+            continue
+        clause = re.sub(r"<[^>]*>", "", m.group(1))
+        for item in clause.split(","):
+            name = item.strip().split(".")[-1].strip()
+            if name and re.match(r"^[A-Z]\w*$", name) and name not in supers:
+                supers.append(name)
+    return tuple(supers)
+
+
+def _count_impls_in_files(items: List[Tuple[str, Tuple[str, str]]], target_name: str) -> int:
+    pat = re.compile(
+        r"\b(?:implements|extends)\b[^{]*\b" + re.escape(target_name) + r"\b"
+        + r"|\bnew\s+" + re.escape(target_name) + r"(?:<[^>]*>)?\s*\([^)]*\)\s*\{"
+    )
+    count = 0
+    for _, (_, clean) in items:
+        if target_name in clean and pat.search(clean):
+            count += 1
+    return count
+
+
 def analyze_java_module_regex(
     target_dir: str,
     base_package: str = "",
@@ -316,7 +352,7 @@ def analyze_java_module_regex(
         # Top-level type declaration
         top_pat = re.compile(
             r"(?m)^(public|protected|private)?\s*(abstract\s+|final\s+|sealed\s+|non-sealed\s+)*"
-            r"(class|interface|enum|record)\s+" + re.escape(top_name) + r"\b"
+            r"(class|interface|enum|record)\s+" + re.escape(top_name) + r"\b([^{;]*)"
         )
         tm = top_pat.search(clean)
         if tm:
@@ -324,6 +360,12 @@ def analyze_java_module_regex(
             t_vis = tm.group(1) or "package"
             t_mods = tm.group(2) or ""
             t_kind = tm.group(3)
+            t_header = tm.group(4) or ""
+            t_supers = _extract_supertypes_regex(t_header)
+            is_func = t_kind == "interface" and any(
+                "@FunctionalInterface" in raw_lines[i] for i in range(max(0, t_ln - 5), t_ln)
+            )
+            has_close = bool(re.search(r"\bvoid\s+close\s*\(\s*\)", clean))
             same_refs = 0
             cross_refs = 0
             tname_pat = re.compile(r"\b" + re.escape(top_name) + r"\b")
@@ -335,6 +377,8 @@ def analyze_java_module_regex(
                         same_refs += 1
                     else:
                         cross_refs += 1
+            main_impls = _count_impls_in_files(main_items, top_name) if t_kind == "interface" else 0
+            test_impls = _count_impls_in_files(test_items, top_name) if t_kind == "interface" else 0
             ir.top_level_types.append(
                 TopLevelTypeDecl(
                     name=top_name,
@@ -347,8 +391,51 @@ def analyze_java_module_regex(
                     same_pkg_refs=same_refs,
                     cross_pkg_refs=cross_refs,
                     is_abstract="abstract" in t_mods,
+                    supertypes=t_supers,
+                    has_close_method=has_close,
+                    is_functional_interface=is_func,
+                    main_impl_count=main_impls,
+                    test_impl_count=test_impls,
                 )
             )
+
+        # Top-level class fields (brace depth == 1 only, avoiding local variables in methods)
+        if tm and tm.group(3) in ("class", "enum"):
+            field_line_pat = re.compile(
+                r"^\s*(public|protected|private)?\s*(static\s+)?(final\s+)?(volatile\s+|transient\s+)*"
+                r"([\w.<>\[\], ?]+?)\s+(\w+)\s*(?:=\s*([^;]+))?;\s*$"
+            )
+            brace_depth = 0
+            for f_ln, cline in enumerate(clean_lines, 1):
+                if brace_depth == 1:
+                    fm = field_line_pat.match(cline)
+                    if fm:
+                        f_type_raw = fm.group(5).strip()
+                        f_name = fm.group(6)
+                        if f_type_raw not in ("return", "throw", "package", "import", "case", "new"):
+                            f_vis = fm.group(1) or "package"
+                            f_static = bool(fm.group(2))
+                            f_final = bool(fm.group(3))
+                            base_type = re.sub(r"<[^>]*>", "", f_type_raw).replace("[]", "").strip().split(".")[-1]
+                            init_expr = fm.group(7) or ""
+                            if f_static and f_final:
+                                nm = re.search(r"\bnew\s+([\w.]+)", init_expr)
+                                if nm:
+                                    base_type = f"{base_type}={nm.group(1).split('.')[-1]}"
+                            ir.fields.append(
+                                FieldDecl(
+                                    owner=top_name,
+                                    owner_pkg=rel_pkg,
+                                    name=f_name,
+                                    type_name=base_type,
+                                    visibility=f_vis,
+                                    is_static=f_static,
+                                    is_final=f_final,
+                                    path=path,
+                                    line=f_ln,
+                                )
+                            )
+                brace_depth += cline.count("{") - cline.count("}")
 
         # Class-to-class dependency edges within target module
         for other_name, (dst_path, _, dst_rel_pkg) in top_type_index.items():
@@ -426,13 +513,26 @@ def analyze_java_module_regex(
         # Public & protected methods (flexible indentation + multi-annotation @Override)
         methods = defaultdict(list)
         method_pat = re.compile(
-            r"(?m)^(?:[ \t]{2,8})(?:@\w+(?:\([^)]*\))?\s+)*(public|protected)\s+(static\s+)?([\w<>\[\], ?]+?)\s+(\w+)\s*\(([^)]*)\)\s*(?:throws[^{]+)?\{"
+            r"(?m)^(?:[ \t]{2,8})(?:@\w+(?:\([^)]*\))?\s+)*(public|protected)\s+(static\s+)?([\w<>\[\], ?]+?)\s+(\w+)\s*\(([^)]*)\)\s*(?:throws\s+([^{]+))?\{"
         )
         for m in method_pat.finditer(clean):
             ln = clean[: m.start()].count("\n") + 1
+            vis, st, ret_type, mname, params, throws_clause = m.groups()
+            ir.method_signatures.append(
+                MethodSignatureDecl(
+                    owner=top_name,
+                    owner_pkg=rel_pkg,
+                    name=mname,
+                    visibility=vis,
+                    return_types=_extract_upper_types(ret_type or ""),
+                    param_types=_extract_upper_types(params or ""),
+                    thrown_types=_extract_upper_types(throws_clause or ""),
+                    path=path,
+                    line=ln,
+                )
+            )
             if _has_override_above(raw_lines, ln):
                 continue
-            vis, st, _, mname, params = m.groups()
             if mname in SKIP_METHODS or mname == top_name:
                 continue
             arity, is_varargs = _parse_params(params)

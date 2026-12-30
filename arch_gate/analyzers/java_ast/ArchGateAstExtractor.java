@@ -9,6 +9,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,6 +24,7 @@ import javax.tools.StandardLocation;
 import javax.tools.ToolProvider;
 
 import com.sun.source.tree.AnnotationTree;
+import com.sun.source.tree.ArrayTypeTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.ExpressionTree;
@@ -39,6 +41,7 @@ import com.sun.source.tree.PackageTree;
 import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.VariableTree;
+import com.sun.source.tree.WildcardTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
 import com.sun.source.util.TreePathScanner;
@@ -203,10 +206,10 @@ public class ArchGateAstExtractor {
         return "package";
     }
 
-    private static boolean hasOverrideAnnotation(ModifiersTree mods) {
+    private static boolean hasAnnotation(ModifiersTree mods, String simpleName) {
         for (AnnotationTree ann : mods.getAnnotations()) {
             String name = ann.getAnnotationType().toString();
-            if (name.equals("Override") || name.endsWith(".Override")) {
+            if (name.equals(simpleName) || name.endsWith("." + simpleName)) {
                 return true;
             }
         }
@@ -239,6 +242,9 @@ public class ArchGateAstExtractor {
         while (cur instanceof ParameterizedTypeTree) {
             cur = ((ParameterizedTypeTree) cur).getType();
         }
+        if (cur instanceof ArrayTypeTree) {
+            return extractSimpleTypeNameFromTree(((ArrayTypeTree) cur).getType());
+        }
         if (cur instanceof IdentifierTree) {
             return ((IdentifierTree) cur).getName().toString();
         }
@@ -250,8 +256,52 @@ public class ArchGateAstExtractor {
         if (lt >= 0) {
             raw = raw.substring(0, lt);
         }
+        int br = raw.indexOf('[');
+        if (br >= 0) {
+            raw = raw.substring(0, br);
+        }
         int dot = raw.lastIndexOf('.');
         return dot >= 0 ? raw.substring(dot + 1) : raw;
+    }
+
+    private static void collectTypeNames(Tree tree, Set<String> out) {
+        if (tree == null) {
+            return;
+        }
+        if (tree instanceof ParameterizedTypeTree) {
+            ParameterizedTypeTree pt = (ParameterizedTypeTree) tree;
+            collectTypeNames(pt.getType(), out);
+            for (Tree arg : pt.getTypeArguments()) {
+                collectTypeNames(arg, out);
+            }
+            return;
+        }
+        if (tree instanceof ArrayTypeTree) {
+            collectTypeNames(((ArrayTypeTree) tree).getType(), out);
+            return;
+        }
+        if (tree instanceof WildcardTree) {
+            collectTypeNames(((WildcardTree) tree).getBound(), out);
+            return;
+        }
+        if (tree instanceof IdentifierTree) {
+            String name = ((IdentifierTree) tree).getName().toString();
+            if (!name.isEmpty() && Character.isUpperCase(name.charAt(0))) {
+                out.add(name);
+            }
+            return;
+        }
+        if (tree instanceof MemberSelectTree) {
+            String id = ((MemberSelectTree) tree).getIdentifier().toString();
+            if (!id.isEmpty() && Character.isUpperCase(id.charAt(0))) {
+                out.add(id);
+            }
+            return;
+        }
+        String simple = extractSimpleTypeNameFromTree(tree);
+        if (!simple.isEmpty() && Character.isUpperCase(simple.charAt(0))) {
+            out.add(simple);
+        }
     }
 
     private static final class UnitScanner extends TreePathScanner<Void, Void> {
@@ -263,6 +313,8 @@ public class ArchGateAstExtractor {
         private final Deque<String> classStack = new ArrayDeque<>();
         private final Deque<String> kindStack = new ArrayDeque<>();
         private final Deque<String> extendsStack = new ArrayDeque<>();
+        private final Map<String, TypeDeclFact> topTypeMap = new HashMap<>();
+        private int methodDepth = 0;
 
         UnitScanner(
             CompilationUnitTree unit,
@@ -297,20 +349,42 @@ public class ArchGateAstExtractor {
                 String kind = mapTypeKind(node.getKind());
                 String vis = extractVisibility(node.getModifiers());
                 boolean isAbstract = node.getModifiers().getFlags().contains(Modifier.ABSTRACT);
+                boolean isFunctional = hasAnnotation(node.getModifiers(), "FunctionalInterface");
+
+                List<String> supers = new ArrayList<>();
+                Tree ext = node.getExtendsClause();
+                String extSimple = "";
+                if (ext != null) {
+                    extSimple = extractSimpleTypeNameFromTree(ext);
+                    if (!extSimple.isEmpty()) {
+                        supers.add(extSimple);
+                    }
+                }
+                for (Tree impl : node.getImplementsClause()) {
+                    String implSimple = extractSimpleTypeNameFromTree(impl);
+                    if (!implSimple.isEmpty()) {
+                        supers.add(implSimple);
+                        fact.implementedTypes.add(implSimple);
+                    }
+                }
+                if (!extSimple.isEmpty() && !kind.equals("interface")) {
+                    fact.implementedTypes.add(extSimple);
+                }
+
                 if (classStack.isEmpty()) {
-                    fact.topTypes.add(new TypeDeclFact("", simpleName, kind, vis, isAbstract, ln));
+                    TypeDeclFact decl = new TypeDeclFact("", simpleName, kind, vis, isAbstract, isFunctional, supers, ln);
+                    fact.topTypes.add(decl);
+                    topTypeMap.put(simpleName, decl);
                 } else {
                     String owner = classStack.peek();
-                    // Members of an interface are implicitly public
                     if (vis.equals("package") && "interface".equals(kindStack.peek())) {
                         vis = "public";
                     }
-                    fact.nestedTypes.add(new TypeDeclFact(owner, simpleName, kind, vis, isAbstract, ln));
+                    fact.nestedTypes.add(new TypeDeclFact(owner, simpleName, kind, vis, isAbstract, isFunctional, supers, ln));
                 }
                 classStack.push(simpleName);
                 kindStack.push(kind);
-                Tree ext = node.getExtendsClause();
-                extendsStack.push(ext instanceof ExpressionTree ? extractSimpleTypeName((ExpressionTree) ext) : (ext != null ? extractSimpleTypeNameFromTree(ext) : ""));
+                extendsStack.push(extSimple);
             }
             try {
                 return super.visitClass(node, p);
@@ -324,8 +398,51 @@ public class ArchGateAstExtractor {
         }
 
         @Override
+        public Void visitVariable(VariableTree node, Void p) {
+            // Capture top-level class fields only (not local variables or parameters)
+            if (methodDepth == 0 && classStack.size() == 1) {
+                String owner = classStack.peek();
+                String ownerKind = kindStack.peek();
+                long start = positions.getStartPosition(unit, node);
+                long end = positions.getEndPosition(unit, node);
+                boolean isEnumConst = "enum".equals(ownerKind) && node.getType() != null
+                    && extractSimpleTypeNameFromTree(node.getType()).equals(owner)
+                    && node.getModifiers().getFlags().contains(Modifier.STATIC)
+                    && node.getModifiers().getFlags().contains(Modifier.FINAL);
+                boolean isRecordComponent = "record".equals(ownerKind)
+                    && !node.getModifiers().getFlags().contains(Modifier.STATIC);
+                if (start >= 0 && end > start && !isEnumConst && !isRecordComponent && node.getType() != null) {
+                    Set<Modifier> flags = node.getModifiers().getFlags();
+                    String vis = extractVisibility(node.getModifiers());
+                    boolean isStatic = flags.contains(Modifier.STATIC) || "interface".equals(ownerKind);
+                    boolean isFinal = flags.contains(Modifier.FINAL) || "interface".equals(ownerKind);
+                    String typeName = extractSimpleTypeNameFromTree(node.getType());
+                    if (isStatic && isFinal && node.getInitializer() instanceof NewClassTree) {
+                        String initType = extractSimpleTypeName(((NewClassTree) node.getInitializer()).getIdentifier());
+                        if (!initType.isEmpty()) {
+                            typeName = typeName + "=" + initType;
+                        }
+                    }
+                    int ln = getLine(positions, unit, lineMap, node);
+                    fact.fields.add(
+                        new FieldFact(
+                            owner,
+                            node.getName().toString(),
+                            typeName,
+                            vis,
+                            isStatic,
+                            isFinal,
+                            ln
+                        )
+                    );
+                }
+            }
+            return super.visitVariable(node, p);
+        }
+
+        @Override
         public Void visitMethod(MethodTree node, Void p) {
-            if (!classStack.isEmpty() && classStack.size() == 1) {
+            if (classStack.size() == 1) {
                 String owner = classStack.peek();
                 String ownerKind = kindStack.peek();
                 String name = node.getName().toString();
@@ -337,7 +454,7 @@ public class ArchGateAstExtractor {
                 }
                 boolean isStatic = flags.contains(Modifier.STATIC);
                 boolean isAbstract = flags.contains(Modifier.ABSTRACT) || node.getBody() == null;
-                boolean hasOverride = hasOverrideAnnotation(node.getModifiers());
+                boolean hasOverride = hasAnnotation(node.getModifiers(), "Override");
                 List<? extends VariableTree> params = node.getParameters();
                 int arity = params.size();
                 boolean isVarArgs = false;
@@ -350,10 +467,29 @@ public class ArchGateAstExtractor {
                     }
                 }
                 int ln = getLine(positions, unit, lineMap, node);
-                // Skip synthetic default constructors (pos == -1 or end <= start)
                 long mStart = positions.getStartPosition(unit, node);
                 long mEnd = positions.getEndPosition(unit, node);
                 if (mStart >= 0 && mEnd > mStart) {
+                    if (!isCtor && name.equals("close") && arity == 0) {
+                        TypeDeclFact ownerDecl = topTypeMap.get(owner);
+                        if (ownerDecl != null) {
+                            ownerDecl.hasCloseMethod = true;
+                        }
+                    }
+
+                    Set<String> retTypes = new LinkedHashSet<>();
+                    if (!isCtor && node.getReturnType() != null) {
+                        collectTypeNames(node.getReturnType(), retTypes);
+                    }
+                    Set<String> paramTypes = new LinkedHashSet<>();
+                    for (VariableTree vt : params) {
+                        collectTypeNames(vt.getType(), paramTypes);
+                    }
+                    Set<String> thrownTypes = new LinkedHashSet<>();
+                    for (ExpressionTree th : node.getThrows()) {
+                        collectTypeNames(th, thrownTypes);
+                    }
+
                     fact.methods.add(
                         new MethodFact(
                             owner,
@@ -365,12 +501,20 @@ public class ArchGateAstExtractor {
                             hasOverride,
                             arity,
                             isVarArgs,
+                            new ArrayList<>(retTypes),
+                            new ArrayList<>(paramTypes),
+                            new ArrayList<>(thrownTypes),
                             ln
                         )
                     );
                 }
             }
-            return super.visitMethod(node, p);
+            methodDepth++;
+            try {
+                return super.visitMethod(node, p);
+            } finally {
+                methodDepth--;
+            }
         }
 
         @Override
@@ -379,6 +523,9 @@ public class ArchGateAstExtractor {
             if (!target.isEmpty()) {
                 int arity = node.getArguments().size();
                 fact.recordCtorCall(target, arity);
+                if (node.getClassBody() != null) {
+                    fact.implementedTypes.add(target);
+                }
             }
             return super.visitNewClass(node, p);
         }
@@ -475,14 +622,56 @@ public class ArchGateAstExtractor {
         final String kind;
         final String visibility;
         final boolean isAbstract;
+        final boolean isFunctional;
+        final List<String> supertypes;
         final int line;
+        boolean hasCloseMethod = false;
 
-        TypeDeclFact(String owner, String name, String kind, String visibility, boolean isAbstract, int line) {
+        TypeDeclFact(
+            String owner,
+            String name,
+            String kind,
+            String visibility,
+            boolean isAbstract,
+            boolean isFunctional,
+            List<String> supertypes,
+            int line
+        ) {
             this.owner = owner;
             this.name = name;
             this.kind = kind;
             this.visibility = visibility;
             this.isAbstract = isAbstract;
+            this.isFunctional = isFunctional;
+            this.supertypes = supertypes;
+            this.line = line;
+        }
+    }
+
+    private static final class FieldFact {
+        final String owner;
+        final String name;
+        final String typeName;
+        final String visibility;
+        final boolean isStatic;
+        final boolean isFinal;
+        final int line;
+
+        FieldFact(
+            String owner,
+            String name,
+            String typeName,
+            String visibility,
+            boolean isStatic,
+            boolean isFinal,
+            int line
+        ) {
+            this.owner = owner;
+            this.name = name;
+            this.typeName = typeName;
+            this.visibility = visibility;
+            this.isStatic = isStatic;
+            this.isFinal = isFinal;
             this.line = line;
         }
     }
@@ -497,6 +686,9 @@ public class ArchGateAstExtractor {
         final boolean hasOverride;
         final int arity;
         final boolean isVarArgs;
+        final List<String> returnTypes;
+        final List<String> paramTypes;
+        final List<String> thrownTypes;
         final int line;
 
         MethodFact(
@@ -509,6 +701,9 @@ public class ArchGateAstExtractor {
             boolean hasOverride,
             int arity,
             boolean isVarArgs,
+            List<String> returnTypes,
+            List<String> paramTypes,
+            List<String> thrownTypes,
             int line
         ) {
             this.owner = owner;
@@ -520,6 +715,9 @@ public class ArchGateAstExtractor {
             this.hasOverride = hasOverride;
             this.arity = arity;
             this.isVarArgs = isVarArgs;
+            this.returnTypes = returnTypes;
+            this.paramTypes = paramTypes;
+            this.thrownTypes = thrownTypes;
             this.line = line;
         }
     }
@@ -532,12 +730,14 @@ public class ArchGateAstExtractor {
         final List<ImportFact> imports = new ArrayList<>();
         final List<TypeDeclFact> topTypes = new ArrayList<>();
         final List<TypeDeclFact> nestedTypes = new ArrayList<>();
+        final List<FieldFact> fields = new ArrayList<>();
         final List<MethodFact> methods = new ArrayList<>();
         final Map<String, Map<Integer, Integer>> ctorCalls = new HashMap<>();
         final Map<String, Map<Integer, Integer>> thisCalls = new HashMap<>();
         final Map<String, Map<Integer, Integer>> methodCalls = new HashMap<>();
         final Set<String> ctorRefs = new HashSet<>();
         final Set<String> methodRefs = new HashSet<>();
+        final Set<String> implementedTypes = new HashSet<>();
         final Map<String, Integer> typeRefs = new LinkedHashMap<>();
         final Map<String, Integer> qualifiedRefs = new LinkedHashMap<>();
 
@@ -588,6 +788,25 @@ public class ArchGateAstExtractor {
             sb.append(",\"nested_types\":");
             appendTypeDecls(sb, nestedTypes);
 
+            sb.append(",\"fields\":[");
+            for (int i = 0; i < fields.size(); i++) {
+                if (i > 0) sb.append(',');
+                FieldFact fl = fields.get(i);
+                sb.append("{\"owner\":");
+                appendJsonString(sb, fl.owner);
+                sb.append(",\"name\":");
+                appendJsonString(sb, fl.name);
+                sb.append(",\"type\":");
+                appendJsonString(sb, fl.typeName);
+                sb.append(",\"vis\":");
+                appendJsonString(sb, fl.visibility);
+                sb.append(",\"static\":").append(fl.isStatic);
+                sb.append(",\"final\":").append(fl.isFinal);
+                sb.append(",\"line\":").append(fl.line);
+                sb.append('}');
+            }
+            sb.append(']');
+
             sb.append(",\"methods\":[");
             for (int i = 0; i < methods.size(); i++) {
                 if (i > 0) sb.append(',');
@@ -604,6 +823,12 @@ public class ArchGateAstExtractor {
                 sb.append(",\"override\":").append(m.hasOverride);
                 sb.append(",\"arity\":").append(m.arity);
                 sb.append(",\"varargs\":").append(m.isVarArgs);
+                sb.append(",\"ret_types\":");
+                appendStringList(sb, m.returnTypes);
+                sb.append(",\"param_types\":");
+                appendStringList(sb, m.paramTypes);
+                sb.append(",\"thrown_types\":");
+                appendStringList(sb, m.thrownTypes);
                 sb.append(",\"line\":").append(m.line);
                 sb.append('}');
             }
@@ -620,6 +845,8 @@ public class ArchGateAstExtractor {
             appendStringSet(sb, ctorRefs);
             sb.append(",\"method_refs\":");
             appendStringSet(sb, methodRefs);
+            sb.append(",\"implemented_types\":");
+            appendStringSet(sb, implementedTypes);
 
             sb.append(",\"type_refs\":");
             appendStringIntMap(sb, typeRefs);
@@ -643,6 +870,10 @@ public class ArchGateAstExtractor {
             sb.append(",\"vis\":");
             appendJsonString(sb, d.visibility);
             sb.append(",\"abstract\":").append(d.isAbstract);
+            sb.append(",\"functional\":").append(d.isFunctional);
+            sb.append(",\"has_close\":").append(d.hasCloseMethod);
+            sb.append(",\"supertypes\":");
+            appendStringList(sb, d.supertypes);
             sb.append(",\"line\":").append(d.line);
             sb.append('}');
         }
@@ -666,6 +897,15 @@ public class ArchGateAstExtractor {
             sb.append('}');
         }
         sb.append('}');
+    }
+
+    private static void appendStringList(StringBuilder sb, List<String> list) {
+        sb.append('[');
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            appendJsonString(sb, list.get(i));
+        }
+        sb.append(']');
     }
 
     private static void appendStringSet(StringBuilder sb, Set<String> set) {

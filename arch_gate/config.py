@@ -10,7 +10,14 @@ from arch_gate.ir import Finding
 
 DEFAULT_CONFIG_NAMES = (".arch-gate.yml", ".arch-gate.yaml", ".arch-gate.json")
 DEFAULT_BASELINE_NAME = ".arch-gate-baseline.json"
-MAP_SECTION_KEYS = {"layers", "forbidden_imports", "rule_severities"}
+MAP_SECTION_KEYS = {
+    "layers",
+    "forbidden_imports",
+    "rule_severities",
+    "facades",
+    "layer_purity",
+    "module_layers",
+}
 VALID_SEVERITIES = {"ERROR", "WARN", "OFF"}
 
 
@@ -24,9 +31,13 @@ class GateConfig:
     ignore_rules: Set[str] = field(default_factory=set)
     ignore_paths: List[str] = field(default_factory=list)
     public_api_packages: List[str] = field(default_factory=lambda: ["(root)"])
+    internal_packages: List[str] = field(default_factory=lambda: ["internal"])
     modules: List[str] = field(default_factory=list)
     layers: Dict[str, List[str]] = field(default_factory=dict)
     forbidden_imports: Dict[str, List[str]] = field(default_factory=dict)
+    facades: Dict[str, List[str]] = field(default_factory=dict)
+    layer_purity: Dict[str, List[str]] = field(default_factory=dict)
+    module_layers: Dict[str, List[str]] = field(default_factory=dict)
     rule_severities: Dict[str, str] = field(default_factory=dict)
     config_dir: str = ""
 
@@ -142,6 +153,12 @@ def discover_config_path(target_dir: str, explicit_path: Optional[str] = None) -
     return None
 
 
+def _parse_str_list_map(raw_val: object) -> Dict[str, List[str]]:
+    if not isinstance(raw_val, dict):
+        return {}
+    return {str(k): [str(v) for v in vals] for k, vals in raw_val.items() if isinstance(vals, list)}
+
+
 def load_config(config_path: Optional[str]) -> GateConfig:
     if not config_path or not os.path.isfile(config_path):
         return GateConfig()
@@ -169,14 +186,15 @@ def load_config(config_path: Optional[str]) -> GateConfig:
         cfg.ignore_paths = [str(p) for p in raw["ignore_paths"]]
     if isinstance(raw.get("public_api_packages"), list):
         cfg.public_api_packages = [str(p) for p in raw["public_api_packages"]]
+    if isinstance(raw.get("internal_packages"), list):
+        cfg.internal_packages = [str(p) for p in raw["internal_packages"]]
     if isinstance(raw.get("modules"), list):
         cfg.modules = [str(m) for m in raw["modules"]]
-    if isinstance(raw.get("layers"), dict):
-        cfg.layers = {str(k): [str(v) for v in vals] for k, vals in raw["layers"].items() if isinstance(vals, list)}
-    if isinstance(raw.get("forbidden_imports"), dict):
-        cfg.forbidden_imports = {
-            str(k): [str(v) for v in vals] for k, vals in raw["forbidden_imports"].items() if isinstance(vals, list)
-        }
+    cfg.layers = _parse_str_list_map(raw.get("layers"))
+    cfg.forbidden_imports = _parse_str_list_map(raw.get("forbidden_imports"))
+    cfg.facades = _parse_str_list_map(raw.get("facades"))
+    cfg.layer_purity = _parse_str_list_map(raw.get("layer_purity"))
+    cfg.module_layers = _parse_str_list_map(raw.get("module_layers"))
     if isinstance(raw.get("rule_severities"), dict):
         for rule_id, sev in raw["rule_severities"].items():
             sev_upper = str(sev).upper()
@@ -215,7 +233,7 @@ def write_baseline(baseline_path: str, findings: List[Finding], base_dir: str = 
 
 def render_sample_config(base_pkg: str, subpackages: Set[str]) -> str:
     lines = [
-        "# arch-gate configuration (freeze package DAG & architecture thresholds)",
+        "# arch-gate configuration (package DAG & architecture thresholds)",
         f"base_package: {base_pkg}" if base_pkg else "# base_package: com.example.module",
         "analyzer: auto",
         "max_lines: 500",
@@ -223,11 +241,15 @@ def render_sample_config(base_pkg: str, subpackages: Set[str]) -> str:
         "max_nested_types: 5",
         "ignore_rules: []",
         "public_api_packages: [(root)]",
+        "internal_packages: [internal]",
         "",
         "# Optional per-rule severity overrides: ERROR | WARN | OFF",
         "rule_severities:",
         "  type-cycle: WARN",
         "  top-level-visibility: WARN",
+        "  unclosed-resource-owner: WARN",
+        "  mutable-static-state: WARN",
+        "  single-impl-interface: WARN",
         "  module-bloat: WARN",
         "",
         "# Allowed outbound dependencies per subpackage (unlisted subpackages are unchecked).",
@@ -246,6 +268,15 @@ def render_sample_config(base_pkg: str, subpackages: Set[str]) -> str:
             "# Optional forbidden external/cross-module import prefixes per subpackage (use `*` for all).",
             "# forbidden_imports:",
             "#   model: [java.sql, javax.sql]",
+            "",
+            "# Optional subpackage facade entry types (blocks bypassing entry classes).",
+            "# facades:",
+            "#   store: [OrderStore]",
+            "",
+            "# Optional structural purity traits: immutable | stateless | enums-only | no-io",
+            "# layer_purity:",
+            "#   model: [immutable, no-io]",
+            "#   enums: [enums-only]",
         ]
     )
     return "\n".join(lines) + "\n"

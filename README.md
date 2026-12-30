@@ -7,10 +7,10 @@ Zero-build-dependency, sub-second cross-file architecture gate for Java modules.
 `arch-gate` analyzes cross-file module structure directly from Java source trees without compiling the project or resolving external build dependencies.
 
 Key capabilities:
-- **Package & class cycle detection**: Tarjan SCC across subpackages (`package-cycle`, with cheapest edges to break) and within a subpackage (`type-cycle`).
-- **Declarative boundaries**: Enforces allowed subpackage dependencies (`layers`) and blocked import prefixes (`forbidden_imports`) from `.arch-gate.yml`.
-- **Test-only API & visibility checks**: Detects `src/main` constructors, overloads, and `protected` hooks referenced only from `src/test`, plus over-exposed nested and top-level `public` types.
-- **Module size & fan-out checks**: Flags oversized classes, high cross-subpackage fan-out, and excessive nested types.
+- **Module, package, and class cycle detection**: Tarjan SCC across workspace modules (`module-cycle`), subpackages (`package-cycle`, with cheapest edges to break), and classes within a subpackage (`type-cycle`).
+- **Declarative boundaries & purity**: Enforces allowed dependencies (`layers`, `module_layers`), blocked import prefixes (`forbidden_imports`), subpackage entry facades (`facades`), and structural layer purity (`layer_purity`: `immutable`, `stateless`, `enums-only`, `no-io`).
+- **API & visibility discipline**: Blocks public signature leaks of internal/package-private types (`api-type-leak`), detects `src/main` APIs referenced only from `src/test` (`test-only-api`), and tightens over-exposed nested and top-level `public` types (`over-exposed-type`, `top-level-visibility`).
+- **Resource & state hygiene**: Flags classes holding `AutoCloseable`/`Closeable` fields without implementing `AutoCloseable` or `close()` (`unclosed-resource-owner`), exposed mutable static state (`mutable-static-state`), redundant single-implementation internal interfaces (`single-impl-interface`), and oversized/high-fan-out classes (`module-bloat`).
 - **Incremental adoption**: Portable relative-path `--baseline` snapshots and git-diff scoping (`--changed-only`, `--diff-base`).
 - **Multiple outputs**: Human-readable reports, compact `--format agent` lines, JSON, SARIF 2.1.0, and Mermaid DAG flowcharts.
 
@@ -58,11 +58,15 @@ max_nested_types: 5
 ignore_rules: []
 ignore_paths: [generated/]
 public_api_packages: [(root)]
+internal_packages: [internal]
 
 # Per-rule severity override: ERROR | WARN | OFF
 rule_severities:
   type-cycle: ERROR
   top-level-visibility: WARN
+  unclosed-resource-owner: WARN
+  mutable-static-state: WARN
+  single-impl-interface: WARN
   module-bloat: WARN
 
 # Allowed outbound dependencies per subpackage (unlisted subpackages are unchecked).
@@ -82,15 +86,30 @@ forbidden_imports:
   model: [java.sql, javax.sql]
   "*": [java.util.Date]
 
-# Optional multi-module workspace list (relative to .arch-gate.yml)
+# Guarded subpackage entry-point facade types (blocks bypassing entry classes)
+facades:
+  store: [OrderStore]
+
+# Structural purity traits per layer: immutable | stateless | enums-only | no-io
+layer_purity:
+  model: [immutable, no-io]
+  codec: [stateless]
+  enums: [enums-only]
+
+# Optional multi-module workspace configuration (root .arch-gate.yml)
 # modules:
-#   - order-core/src/main/java
+#   - order-model/src/main/java
 #   - order-api/src/main/java
+#   - order-core/src/main/java
+# module_layers:
+#   order-model: []
+#   order-api: [order-model]
+#   order-core: [order-api, order-model]
 ```
 
 ### 2. Multi-module workspaces
 
-Pass multiple directories, point at a workspace root containing `*/src/main/java` submodules, or list `modules:` in `.arch-gate.yml`:
+Pass multiple directories, point at a workspace root containing `*/src/main/java` submodules, or list `modules:` in `.arch-gate.yml`. Workspace runs evaluate both per-module rules and cross-module `module-cycle` / `module-boundary` rules:
 
 ```bash
 arch-gate path/to/workspace --strict
@@ -111,7 +130,7 @@ arch-gate path/to/module --baseline .arch-gate-baseline.json --strict
 
 ### 4. Incremental git-diff gating (`--changed-only`, `--diff-base`)
 
-Analyzes the entire module for accurate cross-file edges and reference counts, then filters output to findings touching changed files (or package cycles involving a changed subpackage):
+Analyzes the entire module for accurate cross-file edges and reference counts, then filters output to findings touching changed files (or cycles involving a changed subpackage/module):
 
 ```bash
 # Uncommitted working tree, staged, and untracked files
@@ -138,13 +157,21 @@ arch-gate examples/order-service --format mermaid
 
 | Rule ID | Default Severity | Description |
 | --- | --- | --- |
+| `module-cycle` | `ERROR` | Cross-module circular dependencies in multi-module workspaces (Tarjan SCC) with cheapest edges to cut. |
+| `module-boundary` | `ERROR` | Cross-module imports violating `module_layers:` in the workspace `.arch-gate.yml`. |
 | `package-cycle` | `ERROR` | Subpackage circular dependencies (Tarjan SCC) with cheapest import edges to cut. |
 | `layer-boundary` | `ERROR` | Imports or inline FQNs violating allowed targets in `.arch-gate.yml` `layers:`. |
 | `forbidden-import` | `ERROR` | External or cross-module imports matching `forbidden_imports:` prefixes. |
+| `facade-bypass` | `ERROR` | Cross-subpackage imports bypassing entry types declared in `facades:`. |
+| `layer-purity` | `ERROR` | Violations of structural purity traits (`immutable`, `stateless`, `enums-only`, `no-io`) in `layer_purity:`. |
+| `api-type-leak` | `ERROR` | Public method/constructor signatures exposing types from `internal_packages` or package-private types. |
 | `type-cycle` | `WARN` | Circular class-level dependencies within the same subpackage (Tarjan SCC). |
 | `test-only-api` | `ERROR` / `WARN` | Constructors, method overloads, `protected` hooks, or helpers in `src/main` with `main=0, test>0`. |
 | `over-exposed-type` | `ERROR` / `WARN` | Nested `public`/`protected` classes with zero external or cross-package production references. |
 | `top-level-visibility` | `WARN` | Top-level `public` classes in internal subpackages (outside `public_api_packages`) referenced only in-package. |
+| `unclosed-resource-owner` | `WARN` | Concrete classes holding `AutoCloseable`/`Closeable` fields without implementing `AutoCloseable` or defining `close()`. |
+| `mutable-static-state` | `WARN` | Non-private mutable `static` fields or exposed `static final` mutable containers. |
+| `single-impl-interface` | `WARN` | Internal non-functional interfaces with only 1 production implementation and 0 test implementations. |
 | `module-bloat` | `WARN` | Classes exceeding `max_lines`, `max_fan_out`, or `max_nested_types`. |
 
 Any rule's severity can be set to `ERROR`, `WARN`, or `OFF` via `rule_severities:` in `.arch-gate.yml`.
