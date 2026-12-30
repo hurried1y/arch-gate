@@ -21,6 +21,11 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 
+[project.urls]
+Homepage = "https://github.com/hurried1y/arch-gate"
+Repository = "https://github.com/hurried1y/arch-gate"
+Issues = "https://github.com/hurried1y/arch-gate/issues"
+
 [project.scripts]
 arch-gate = "arch_gate.cli:main"
 

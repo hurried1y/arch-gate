@@ -160,7 +160,7 @@ Drop `arch-gate` directly into CI (with optional SARIF Code Scanning upload and 
 
 ```yaml
 - name: Architecture Gate
-  uses: ./ # or <owner>/arch-gate@v0.2.0
+  uses: hurried1y/arch-gate@v0.2.0
   with:
     target: path/to/src/main/java/com/example/mymodule
     baseline: .arch-gate-baseline.json
